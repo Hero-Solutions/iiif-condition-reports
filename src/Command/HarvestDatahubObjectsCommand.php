@@ -12,6 +12,7 @@ use App\Entity\ObjectManifest;
 use App\Entity\ObjectLogEntry;
 use App\Entity\ObjectRecord;
 use App\Service\ObjectChangeLogger;
+use App\Service\ReportMeasurementSync;
 use Doctrine\DBAL\LockMode;
 use Doctrine\ORM\EntityManagerInterface;
 use Phpoaipmh\Client;
@@ -37,12 +38,16 @@ final class HarvestDatahubObjectsCommand extends Command
     /** @var array<string, ObjectManifest> */
     private array $objectManifestCache = [];
 
+    /** @var array<string, true>|null Limit partial harvests to the affected reports. */
+    private ?array $selectedObjects = null;
+
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
         private readonly ParameterBagInterface $parameters,
         private readonly ObjectChangeLogger $objectLogger,
         private readonly LidoMeasurements $measurements,
         private readonly MainImageHistory $mainImages,
+        private readonly ReportMeasurementSync $reportMeasurements,
     ) {
         parent::__construct();
     }
@@ -72,7 +77,10 @@ final class HarvestDatahubObjectsCommand extends Command
         $created = 0;
         $updated = 0;
         $skipped = 0;
+        $partial = $recordId !== null || $limit !== null || $input->getOption('set');
+        $this->selectedObjects = $partial ? [] : null;
         try {
+            $previous = $this->reportMeasurements->previousMeasurements();
             if ($recordId !== null) {
                 $record = $this->recordNode($endpoint->getRecord($recordId, $config['metadata_prefix']));
                 $prepared = $record === null ? null : $this->prepareRecord($record, $config);
@@ -95,6 +103,11 @@ final class HarvestDatahubObjectsCommand extends Command
             }
 
             $this->entityManager->flush();
+            if ($created + $updated > 0) {
+                $this->entityManager->clear();
+                $drafts = $this->reportMeasurements->synchronizeDrafts($previous, $this->selectedObjects);
+                $output->writeln(sprintf('Afmetingen bijgewerkt in %d concepten.', $drafts));
+            }
         } catch (\JsonException|\RuntimeException $exception) {
             $output->writeln('<error>Datahub fout: ' . $exception->getMessage() . '</error>');
 
@@ -437,6 +450,10 @@ final class HarvestDatahubObjectsCommand extends Command
         if ($measurements !== []) {
             $sourceData['measurements'] = $measurements;
         }
+        $parts = $this->measurements->parts($data, $config['language']);
+        if ($parts !== []) {
+            $sourceData['measurement_parts'] = $parts;
+        }
 
         $this->normalizeDates($sourceData);
         $this->normalizeImageData($sourceData, $config['placeholder_images']);
@@ -459,6 +476,9 @@ final class HarvestDatahubObjectsCommand extends Command
     private function syncPreparedRecord(array $prepared): string
     {
         $inventoryNumber = $prepared['inventory_number'];
+        if ($this->selectedObjects !== null) {
+            $this->selectedObjects[$inventoryNumber] = true;
+        }
         $sourceData = $prepared['source_data'];
         $recordIdentifier = $prepared['record_identifier'];
         $syncedAt = $prepared['synced_at'];

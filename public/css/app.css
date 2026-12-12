@@ -3198,6 +3198,11 @@ tr[data-row-href] {
     font-size: 16px;
 }
 
+.report-measurement-part input[readonly] {
+    background: #eef1f4;
+    color: #364152;
+}
+
 .report-measurement-part h5 {
     margin: 0;
     font-size: 14px;

@@ -45,7 +45,7 @@
                     {% else %}
                         <span>{{ 'reports.no_project'|trans }}</span>
                         {% if can_link_project %}
-                            <a href="{{ path('reports_link_project', {'_locale': app.request.locale, id: report.id}) }}">{{ 'reports.link'|trans }}</a>
+                            <a href="{{ path('reports_link_project', {'_locale': app.request.locale, id: report.id}) }}" data-report-link-project>{{ 'reports.link'|trans }}</a>
                         {% endif %}
                     {% endif %}
                 </p>
@@ -211,9 +211,14 @@
                     <label class="report-field">
                         <span>{{ definition.number_of_parts|trans }}</span>
                         <input {{ report_form.numeric_attributes() }} name="report_data[number_of_parts]" value="{{ report.data.number_of_parts|default('') }}" data-measurement-part-count>
+                        {% if linked_parts %}<small>{{ 'reports.linked_measurements'|trans({'%count%': linked_parts}) }}</small>{% endif %}
                     </label>
                 </div>
-                {{ report_form.render_measurements(definition.measurements, report.data) }}
+                {% if report.data.measurement_groups is defined %}
+                    {{ report_form.measurement_groups(report.data.measurement_groups, measurement_template, linked_parts) }}
+                {% else %}
+                    {{ report_form.render_measurements(definition.measurements, report.data) }}
+                {% endif %}
             </section>
 
             <section class="panel report-tab-panel" data-report-tab-panel="materials" hidden>
@@ -462,9 +467,9 @@
 {% block javascripts %}
     {{ parent() }}
     <script src="/js/numeric-inputs.js?v=2" defer></script>
-    <script src="/js/report-measurements.js?v=3" defer></script>
+    <script src="/js/report-measurements.js?v=4" defer></script>
     <script src="/js/actor-role-form.js?v=10" defer></script>
-    <script src="/js/report-autosave.js?v=6" defer></script>
+    <script src="/js/report-autosave.js?v=7" defer></script>
     <script src="/js/report-choice-menu.js?v=3" defer></script>
     <script src="/js/report-form-tabs.js?v=6" defer></script>
     <script src="/js/report-finalization.js?v=1" defer></script>

@@ -6,7 +6,7 @@ use App\Command\HarvestDatahubObjectsCommand;
 use App\Controller\{ReportAnnotationController, ReportController};
 use App\Datahub\LidoMeasurements;
 use App\Entity\{Annotation, DamageCase, IIIFManifest, ObjectImageVersion, ObjectManifest, ObjectRecord, Report, ReportMainImage, ReportSeries};
-use App\Service\{MainImageHistory, ObjectChangeLogger, ObjectImageStorage, ReportAuthorProvider};
+use App\Service\{MainImageHistory, ObjectChangeLogger, ObjectImageStorage, ReportAuthorProvider, ReportMeasurementDefaults, ReportMeasurementSync};
 use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\{EntityManager, ORMSetup};
 use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
@@ -136,7 +136,8 @@ $manager->flush();
 $report->finalize(1);
 
 // The real harvest update path must preserve URLs without downloading old images.
-$command = new HarvestDatahubObjectsCommand($manager, new ParameterBag(), new ObjectChangeLogger($manager), new LidoMeasurements(), $history);
+$measurements = new ReportMeasurementSync($manager, new ReportMeasurementDefaults());
+$command = new HarvestDatahubObjectsCommand($manager, new ParameterBag(), new ObjectChangeLogger($manager), new LidoMeasurements(), $history, $measurements);
 $prepared = ['inventory_number' => 'IMAGE-TEST', 'record_identifier' => 'fixture', 'source_data' => [
     'iiif_manifest_url' => 'https://images.invalid/b/manifest',
     'iiif_image_info_url' => 'https://images.invalid/b/info.json',

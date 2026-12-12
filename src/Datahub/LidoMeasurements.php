@@ -17,68 +17,125 @@ final class LidoMeasurements
         'diameter' => 'diameter', 'gewicht' => 'weight', 'weight' => 'weight',
     ];
 
-    /** @return array<string, array<string, string>> Lengths in cm, weights in kg, grouped by source extent. */
+    /** @return list<array{extent: string, description: string, display: string, values: array<string, string>}> */
     public function extract(SimpleXMLElement $record, string $language): array
     {
-        $record->registerXPathNamespace('measurement', self::NS);
-        $groups = $provided = $fallbacks = $structured = [];
-
-        foreach ($record->xpath('.//measurement:descriptiveMetadata') ?: [] as $metadata) {
-            if ((string) $metadata->attributes('http://www.w3.org/XML/1998/namespace')->lang !== $language) {
-                continue;
-            }
-
-            $metadata->registerXPathNamespace('measurement', self::NS);
-            foreach ($metadata->xpath('measurement:objectIdentificationWrap/measurement:objectMeasurementsWrap/measurement:objectMeasurementsSet') ?: [] as $set) {
-                $set = $set->children(self::NS);
+        $groups = [];
+        foreach ($this->metadata($record, $language) as $metadata) {
+            foreach ($metadata->objectIdentificationWrap->objectMeasurementsWrap->objectMeasurementsSet ?? [] as $set) {
                 $measurements = $set->objectMeasurements;
                 $extent = trim((string) $measurements->extentMeasurements);
+                $description = trim((string) $measurements->qualifierMeasurements);
+                $display = trim((string) $set->displayObjectMeasurements);
+                // KMSKA repeats the outer set per axis. Never combine different
+                // positions, named parts or display strings just because the extent matches.
+                $key = serialize([$extent, $description, $display]);
+                $groups[$key] ??= compact('extent', 'description', 'display') + ['items' => []];
                 foreach ($measurements->measurementsSet ?? [] as $measurement) {
-                    $structured[$extent][] = [
+                    $groups[$key]['items'][] = [
                         'type' => mb_strtolower(trim((string) $measurement->measurementType)),
                         'value' => trim((string) $measurement->measurementValue),
                         'unit' => (string) $measurement->measurementUnit,
                     ];
                 }
-
-                $fallbacks[$extent] = ($fallbacks[$extent] ?? []) + $this->displayDimensions((string) $set->displayObjectMeasurements);
             }
         }
 
-        foreach ($structured as $extent => $items) {
-            // Some exports put each axis in its own outer XML set.
-            $count = count(array_filter($items, static fn (array $item): bool => $item['type'] === '' || in_array(self::TYPES[$item['type']] ?? null, self::AXES, true)));
-            $position = 0;
-            foreach ($items as $item) {
-                $axis = self::TYPES[$item['type']] ?? null;
-                if ($item['type'] === '' || in_array($axis, self::AXES, true)) {
-                    if ($item['type'] === '' && in_array($count, [2, 3], true)) {
-                        $axis = self::AXES[$position];
-                    }
-                    ++$position;
+        $result = [];
+        foreach ($groups as $group) {
+            $items = $group['items'];
+            unset($group['items']);
+            foreach ($this->values($items, $group['display']) as $values) {
+                $result[] = $group + ['values' => $values];
+            }
+        }
+
+        return $result;
+    }
+
+    /** Direct TMS part numbers from the whole record, in catalogue order. */
+    public function parts(SimpleXMLElement $record, string $language): array
+    {
+        $numbers = [];
+        foreach ($this->metadata($record, $language) as $metadata) {
+            foreach ($metadata->objectRelationWrap->relatedWorksWrap->relatedWorkSet ?? [] as $relation) {
+                $type = $relation->relatedWorkRelType;
+                $whole = false;
+                foreach ($type->term ?? [] as $term) {
+                    $whole = $whole || mb_strtolower(trim((string) $term)) === 'geheel';
                 }
-                if ($axis === null || $item['value'] === '' || isset($provided[$extent][$axis])) {
+                foreach ($type->conceptID ?? [] as $id) {
+                    $whole = $whole || trim((string) $id) === 'http://purl.org/dc/terms/hasPart';
+                }
+                if (!$whole) {
                     continue;
                 }
-
-                // First structured value wins, even when the display text disagrees.
-                $provided[$extent][$axis] = true;
-                $converted = $this->convert($item['value'], $item['unit'], $axis === 'weight');
-                if ($converted !== null) {
-                    $groups[$extent][$axis] = $converted;
+                foreach ($relation->relatedWork->object->objectID ?? [] as $id) {
+                    $attributes = $id->attributes(self::NS);
+                    $number = trim((string) $id);
+                    if ((string) $attributes->type === 'local' && (string) $attributes->source === 'TMS' && $number !== '') {
+                        $numbers[$number] = $number;
+                    }
                 }
             }
         }
 
-        foreach ($fallbacks as $extent => $values) {
+        return array_values($numbers);
+    }
+
+    private function metadata(SimpleXMLElement $record, string $language): iterable
+    {
+        $record->registerXPathNamespace('measurement', self::NS);
+        foreach ($record->xpath('.//measurement:descriptiveMetadata') ?: [] as $metadata) {
+            if ((string) $metadata->attributes('http://www.w3.org/XML/1998/namespace')->lang === $language) {
+                yield $metadata->children(self::NS);
+            }
+        }
+    }
+
+    /** @return list<array<string, string>> Lengths in cm, weights in kg. */
+    private function values(array $items, string $display): array
+    {
+        $count = count(array_filter($items, static fn (array $item): bool => $item['type'] === '' || in_array(self::TYPES[$item['type']] ?? null, self::AXES, true)));
+        $position = 0;
+        $provided = $values = $extra = [];
+        foreach ($items as $item) {
+            $axis = self::TYPES[$item['type']] ?? null;
+            if ($item['type'] === '' || in_array($axis, self::AXES, true)) {
+                if ($item['type'] === '' && in_array($count, [2, 3], true)) {
+                    $axis = self::AXES[$position];
+                }
+                ++$position;
+            }
+            if ($axis === null || $item['value'] === '') {
+                continue;
+            }
+            $provided[$axis] = true;
+            $value = $this->convert($item['value'], $item['unit'], $axis === 'weight');
+            if ($value !== null) {
+                if (isset($values[$axis]) && $values[$axis] !== $value) {
+                    // No registration ID in LIDO. Preserve competing readings separately.
+                    $extra[$axis . ':' . $value] = [$axis => $value];
+                } else {
+                    $values[$axis] = $value;
+                }
+            }
+        }
+
+        if ($extra !== []) {
+            // Conflicting axes with the very same public identifiers cannot be
+            // paired reliably. Keep each reading without manufacturing a tuple.
+            $separate = [];
             foreach ($values as $axis => $value) {
-                if (!isset($provided[$extent][$axis])) {
-                    $groups[$extent][$axis] = $value;
-                }
+                $separate[] = [$axis => $value];
             }
+            return [...$separate, ...array_values($extra)];
+        }
+        if (!isset($provided['diameter'])) {
+            $values += array_diff_key($this->displayDimensions($display), $provided);
         }
 
-        return $groups;
+        return $values === [] ? [] : [$values];
     }
 
     /** @return array<string, string> */

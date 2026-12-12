@@ -3,15 +3,18 @@ declare(strict_types=1);
 
 namespace App\Service;
 
-use App\Entity\{Actor, ProjectActor, ProjectObject, ProjectObjectActor, Report, ReportActor};
+use App\Entity\{Actor, ProjectActor, ProjectObject, ProjectObjectActor, Report, ReportActor, ReportSeries};
 use App\Value\ActorRole;
 use Doctrine\DBAL\LockMode;
 use Doctrine\ORM\EntityManagerInterface;
 
-/** Applies the current loan context to new reports and fills gaps in existing drafts. */
+/** Applies project data to reports and synchronizes existing TMS drafts. */
 final class TmsReportSync
 {
     public const ROLES = [ActorRole::OWNER_LENDER, ActorRole::BORROWER, ActorRole::COURIER, ActorRole::INSURER];
+    private const CREATE = 'create';
+    private const LINK = 'link';
+    private const SYNC = 'sync';
 
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
@@ -39,44 +42,56 @@ final class TmsReportSync
         return $updated;
     }
 
-    /** Existing nonempty report fields are local edits. New reports use the current loan dates. */
+    /** A new report takes the loan dates. A scheduled sync only fills missing dates. */
     public function apply(Report $report, bool $new = false): bool
     {
+        return $this->applyProject($report, $new ? self::CREATE : self::SYNC);
+    }
+
+    /** Linking may add missing data, but must preserve the draft's own fields and actors. */
+    public function link(Report $report, ReportSeries $series): void
+    {
+        $report->setSeries($series);
+        $this->applyProject($report, self::LINK);
+    }
+
+    private function applyProject(Report $report, string $mode): bool
+    {
         $project = $report->getProject();
-        if (!$report->isEditable() || $project?->getTmsId() === null) return false;
-        $em = $this->entityManager;
+        if (!$report->isEditable() || $project === null) return false;
+        if ($mode === self::SYNC && $project->getTmsId() === null) return false;
+
+        $link = $this->entityManager->getRepository(ProjectObject::class)->findOneBy([
+            'project' => $project, 'objectRecord' => $report->getObjectRecord(),
+        ]);
+        $datesChanged = $project->getTmsType() === 'loans' && $this->applyLoanDates($report, $mode === self::CREATE);
+        $actorsChanged = $this->applyActors($report, $link, $mode);
+        return $datesChanged || $actorsChanged;
+    }
+
+    private function applyLoanDates(Report $report, bool $new): bool
+    {
+        $project = $report->getProject();
         $changed = false;
-        $link = $em->getRepository(ProjectObject::class)->findOneBy(['project' => $project, 'objectRecord' => $report->getObjectRecord()]);
-        if ($project->getTmsType() === 'loans') {
-            foreach (['StartedAt' => $project->getStartDate(), 'EndedAt' => $project->getEndDate()] as $field => $date) {
-                if ($date !== null && ($new || $report->{'get' . $field}() === null)
-                    && $report->{'get' . $field}() != $date) {
-                    $report->{'set' . $field}($date);
-                    $changed = true;
-                }
-            }
+        $start = $project->getStartDate();
+        if ($start !== null && ($new || $report->getStartedAt() === null) && $report->getStartedAt() != $start) {
+            $report->setStartedAt($start);
+            $changed = true;
         }
-        if ($new || $report->getDescription() === null) {
-            $parts = [$report->getDescription(), $project->getDescription(), $project->getTmsData()['record']['Remarks'] ?? null, $link?->getNotes()];
-            foreach ($link?->getTmsData()['records'] ?? [] as $record) {
-                $parts[] = $record['Description'] ?? null;
-                $parts[] = $record['Remarks'] ?? null;
-            }
-            $paragraphs = [];
-            foreach ($parts as $part) {
-                foreach (preg_split('/\R\s*\R/u', trim((string) $part)) as $paragraph) {
-                    $paragraph = trim($paragraph);
-                    if ($paragraph !== '') $paragraphs[$paragraph] = $paragraph;
-                }
-            }
-            $parts = array_values($paragraphs);
-            $description = $parts === [] ? null : implode("\n\n", $parts);
-            if ($description !== $report->getDescription()) {
-                $report->setDescription($description);
-                $changed = true;
-            }
+        $end = $project->getEndDate();
+        if ($end !== null && ($new || $report->getEndedAt() === null) && $report->getEndedAt() != $end) {
+            $report->setEndedAt($end);
+            $changed = true;
         }
 
+        return $changed;
+    }
+
+    private function applyActors(Report $report, ?ProjectObject $link, string $mode): bool
+    {
+        $em = $this->entityManager;
+        $project = $report->getProject();
+        $changed = false;
         $ownRole = $project->getTmsType() === 'loans' ? match ($project->getTmsData()['record']['LoanIn'] ?? null) {
             '1' => ActorRole::BORROWER,
             '0' => ActorRole::OWNER_LENDER,
@@ -88,36 +103,43 @@ final class TmsReportSync
         foreach ($existing as $assignment) {
             $actor = $assignment->getActor();
             $imported = $actor->getTmsKey() !== null;
-            if ($imported && !in_array($assignment->getRole(), self::ROLES, true)) {
+            $institution = $ownRole !== null && $this->isInstitution($actor)
+                && in_array($assignment->getRole(), [ActorRole::OWNER_LENDER, ActorRole::BORROWER], true);
+            if ($mode !== self::LINK && $imported && !in_array($assignment->getRole(), self::ROLES, true)) {
                 $em->remove($assignment);
                 $changed = true;
                 continue;
             }
-            if ($ownRole !== null && $this->isInstitution($actor)
-                && in_array($assignment->getRole(), [ActorRole::OWNER_LENDER, ActorRole::BORROWER], true)
-                && $assignment->getRole() !== $ownRole) {
+            if ($mode !== self::LINK && $institution && $assignment->getRole() !== $ownRole) {
                 $assignment->setRole($ownRole);
                 $changed = true;
             }
             $key = self::assignmentKey($assignment);
-            if ($imported && (isset($seen[$key]) || ($hasInstitution && $this->isInstitution($actor) && $assignment->getRole() === $ownRole))) {
+            if ($mode !== self::LINK && $imported && (isset($seen[$key]) || ($hasInstitution && $institution))) {
                 $em->remove($assignment);
                 $changed = true;
                 continue;
             }
             $seen[$key] = true;
-            if ($ownRole !== null && $this->isInstitution($actor) && $assignment->getRole() === $ownRole) $hasInstitution = true;
+            if ($institution) $hasInstitution = true;
         }
 
-        $sources = $em->getRepository(ProjectActor::class)->findBy(['project' => $project], ['id' => 'ASC']);
-        if ($link !== null) $sources = array_merge($sources, $em->getRepository(ProjectObjectActor::class)->findBy(['projectObject' => $link], ['id' => 'ASC']));
+        $order = ['createdAt' => 'ASC', 'id' => 'ASC'];
+        $sources = $em->getRepository(ProjectActor::class)->findBy(['project' => $project], $order);
+        if ($link !== null) $sources = array_merge($sources, $em->getRepository(ProjectObjectActor::class)->findBy(['projectObject' => $link], $order));
         foreach ($sources as $source) {
-            if ($source->getTmsId() === null || !$source->isTmsPresent() || !in_array($source->getRole(), self::ROLES, true)) continue;
+            if ($source->getTmsId() !== null) {
+                if (!$source->isTmsPresent() || !in_array($source->getRole(), self::ROLES, true)) continue;
+            } elseif ($mode === self::SYNC) {
+                continue;
+            }
             $role = $source->getRole();
             if ($ownRole !== null && $this->isInstitution($source->getActor())
                 && in_array($role, [ActorRole::OWNER_LENDER, ActorRole::BORROWER], true)) $role = $ownRole;
             if ($hasInstitution && $this->isInstitution($source->getActor()) && $role === $ownRole) continue;
-            $assignment = (new ReportActor($report, $source->getActor()))->setRole($role)->setContactPerson($source->getContactPerson());
+            $assignment = (new ReportActor($report, $source->getActor()))
+                ->setRole($role)->setCustomRole($source->getCustomRole())->normalizeCustomRole()
+                ->setContactPerson($source->getContactPerson());
             $key = self::assignmentKey($assignment);
             if (isset($seen[$key])) continue;
             $em->persist($assignment);

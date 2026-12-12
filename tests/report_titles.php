@@ -7,7 +7,7 @@ declare(strict_types=1);
 use App\Controller\PageController;
 use App\Controller\ReportController;
 use App\Entity\{ObjectRecord, Report, ReportSeries};
-use App\Service\{MainImageHistory, ReportAuthorProvider, ReportFormDefinition, ReportMeasurementDefaults, ReportTitleFormatter};
+use App\Service\{MainImageHistory, ReportAuthorProvider, ReportFormDefinition, ReportMeasurementDefaults, ReportMeasurementSync, ReportTitleFormatter};
 use App\Twig\ReportExtension;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\{EntityManager, ORMSetup};
@@ -34,12 +34,13 @@ function check(bool $condition, string $message): void
 }
 
 $root = dirname(__DIR__);
-$parameters = Yaml::parseFile($root . '/config/packages/report_form.yaml')['parameters'];
+$parameters = Yaml::parse(file_get_contents($root . '/config/packages/report_form.yaml'))['parameters']
+    + Yaml::parse(file_get_contents($root . '/config/packages/report_compact_form.yaml'))['parameters'];
 $definition = new ReportFormDefinition(new ParameterBag($parameters));
 $translator = new Translator('nl');
 $translator->addLoader('array', new ArrayLoader());
 foreach (['nl', 'en'] as $locale) {
-    $translator->addResource('array', Yaml::parseFile($root . '/translations/messages.' . $locale . '.yaml'), $locale);
+    $translator->addResource('array', Yaml::parse(file_get_contents($root . '/translations/messages.' . $locale . '.yaml')), $locale);
 }
 $titles = new ReportTitleFormatter($definition, $translator);
 $object = new ObjectRecord('TEST-123', 'Fixture object');
@@ -76,6 +77,7 @@ $container = new Container();
 $container->set('security.token_storage', new Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorage());
 $controller->setContainer($container);
 $controllerReflection->getProperty('reportTitles')->setValue($controller, $titles);
+$controllerReflection->getProperty('formDefinition')->setValue($controller, $definition);
 $submit = $controllerReflection->getMethod('applySubmittedReport');
 $submit->invoke($controller, $report, new Request([], [
     'title' => 'User-supplied override', 'type' => 'quick_condition_check',
@@ -98,7 +100,7 @@ $manager->persist($series);
 $manager->persist($report);
 $manager->flush();
 $controllerReflection->getProperty('entityManager')->setValue($controller, $manager);
-$controllerReflection->getProperty('measurementDefaults')->setValue($controller, new ReportMeasurementDefaults());
+$controllerReflection->getProperty('measurementSync')->setValue($controller, new ReportMeasurementSync($manager, new ReportMeasurementDefaults()));
 $controllerReflection->getProperty('mainImages')->setValue($controller, new MainImageHistory($manager));
 $createDraft = $controllerReflection->getMethod('createDraft');
 $draft = $createDraft->invoke($controller, $series);
@@ -106,15 +108,17 @@ $manager->flush();
 check($draft->getBasedOnReport() === $report, 'Draft must retain its source report.');
 check($draft->getStartedAt()->format('Y-m-d') === date('Y-m-d'), 'New draft must use its own inspection date.');
 check($draft->getEndedAt() === null, 'New draft must not inherit an old end date.');
-check($titles->format($draft) === 'Transportcontrole — ' . date('d/m/Y'), 'New draft title copied an old date.');
+check($titles->format($draft) === 'Conditierapport — ' . date('d/m/Y'), 'New draft title must not inherit the previous reason or date.');
 
 $freshObject = new ObjectRecord('TEST-456', 'Second fixture object');
 $freshSeries = new ReportSeries($freshObject, 'Another legacy title');
+$freshSeries->setDescription('Legacy series notes');
 $manager->persist($freshObject);
 $manager->persist($freshSeries);
 $manager->flush();
 $freshDraft = $createDraft->invoke($controller, $freshSeries);
 $manager->flush();
+check($freshDraft->getDescription() === null, 'The first report must start blank even if the series has a description.');
 check($titles->format($freshDraft) === 'Conditierapport — ' . date('d/m/Y'), 'First draft fallback is incorrect.');
 
 $request = new Request();

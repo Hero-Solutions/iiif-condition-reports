@@ -4,7 +4,7 @@ declare(strict_types=1);
 // Isolated SQLite and synthetic entities only: no kernel, credentials or network clients.
 use App\Controller\ReportController;
 use App\Entity\{Actor, ObjectRecord, Project, ProjectActor, ProjectObject, ProjectObjectActor, Report, ReportActor, ReportSeries};
-use App\Service\{ProjectReportDefaults, ReportMeasurementDefaults, TmsReportSync};
+use App\Service\{ProjectReportDefaults, ReportMeasurementDefaults, ReportMeasurementSync, TmsReportSync};
 use App\Value\ActorRole;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\{EntityManager, ORMSetup};
@@ -34,7 +34,7 @@ $project = (new Project('Fixture loan', Project::TYPE_LOAN))->setStartDate($date
 $project->applyTmsSource('loans', '10', ['record' => ['LoanIn' => '1', 'Remarks' => 'Loan remarks']], new DateTimeImmutable());
 $object = (new ObjectRecord('FIXTURE.1', 'Fixture work'))->setObjectType(ObjectRecord::TYPE_PAINTING);
 $link = (new ProjectObject($project, $object))->setNotes('Object notes');
-$link->applyTmsSource(['records' => [['Remarks' => 'Object remarks'], ['Remarks' => 'Object remarks']]]);
+$link->applyTmsSource(['records' => [['Description' => 'Object description', 'Remarks' => 'Object remarks']]]);
 $series = new ReportSeries($object, '', $project);
 foreach ([$project, $object, $link, $series] as $entity) $em->persist($entity);
 $actors = [];
@@ -58,7 +58,7 @@ $em->persist($manual);
 $draft = new Report($series);
 $edited = (new Report($series))->setStartedAt(new DateTimeImmutable('2026-11-02'))->setDescription('Hand-written report description');
 $final = new Report($series);
-$archived = new Report($series);
+$archived = (new Report($series))->setDescription('Old inspection notes');
 foreach ([$draft, $edited, $final, $archived] as $report) {
     $em->persist($report);
     foreach ($actors as $i => $actor) $em->persist((new ReportActor($report, $actor))->setRole($roles[$i]));
@@ -76,9 +76,7 @@ $draft = $em->find(Report::class, $draftId);
 $edited = $em->find(Report::class, $editedId);
 check($draft->getStartedAt() == $date && $draft->getEndedAt() == $end, 'Missing report dates did not use the loan period.');
 check($draft->getReceiptAt() === null, 'Do not invent an actual receipt date.');
-foreach (['Loan description', 'Loan remarks', 'Object notes', 'Object remarks'] as $text) {
-    check(substr_count($draft->getDescription(), $text) === 1, 'Missing/duplicated report description text: ' . $text);
-}
+check($draft->getDescription() === null, 'A sync must leave an empty report description blank.');
 check($edited->getStartedAt()->format('Y-m-d') === '2026-11-02' && $edited->getEndedAt() == $end, 'Existing dates were overwritten or missing end date not filled.');
 check($edited->getDescription() === 'Hand-written report description', 'Existing report description was overwritten.');
 $assignments = $em->getRepository(ReportActor::class)->findBy(['report' => $draft]);
@@ -102,7 +100,7 @@ check(count($visible) === 5, 'Project screen still shows duplicate or irrelevant
 // Exercise actual new-report creation, including its default date and previous-report behavior.
 $controller = (new ReflectionClass(ReportController::class))->newInstanceWithoutConstructor();
 foreach (['entityManager' => $em, 'projectReportDefaults' => new ProjectReportDefaults(),
-    'measurementDefaults' => new ReportMeasurementDefaults(), 'tmsReportSync' => $sync] as $property => $value) {
+    'measurementSync' => new ReportMeasurementSync($em, new ReportMeasurementDefaults()), 'tmsReportSync' => $sync] as $property => $value) {
     (new ReflectionProperty(ReportController::class, $property))->setValue($controller, $value);
 }
 $container = new Container();
@@ -112,10 +110,14 @@ $create = new ReflectionMethod($controller, 'createDraft');
 $series = $em->find(ReportSeries::class, $seriesId);
 $new = $em->wrapInTransaction(fn() => $create->invoke($controller, $series));
 check($new->getStartedAt() == $date && $new->getEndedAt() == $end, 'New report kept today instead of the loan dates.');
-check(count($em->getRepository(ReportActor::class)->findBy(['report' => $new])) === 7, 'New report did not get the filtered actor set.');
-check(substr_count($new->getDescription(), 'Object remarks') === 1, 'New report duplicated remarks from a previous report.');
+check($new->getBasedOnReport()?->getId() === $archivedId, 'Expected the archived report as source.');
+check($em->getRepository(ReportActor::class)->count(['report' => $new]) === 6, 'Expected only the three current lenders, courier, insurer and KMSKA.');
+check($em->getRepository(ReportActor::class)->count(['report' => $new, 'role' => ActorRole::CONSERVATOR]) === 0, 'The previous report conservator was copied.');
+check($new->getDescription() === null, 'A new report must not inherit project, object or previous inspection notes.');
+$new->setDescription('Manual inspection notes');
+$em->flush();
 $second = $em->wrapInTransaction(fn() => $create->invoke($controller, $series));
-check($second->getDescription() === $new->getDescription(), 'Repeated report creation keeps appending the same notes.');
+check($second->getDescription() === null, 'Manual inspection notes must stay with their own report.');
 
 // Outgoing direction must use the source KMSKA actor when available, never create a second assignment.
 $project->applyTmsSource('loans', '10', ['record' => ['LoanIn' => '0', 'Remarks' => 'Loan remarks']], new DateTimeImmutable());
@@ -136,7 +138,7 @@ $previous = (new Report($otherSeries))->setDescription('OTHER PROJECT NOTES');
 foreach ([$otherProject, $otherSeries, $previous] as $entity) $em->persist($entity);
 $em->flush();
 $next = $em->wrapInTransaction(fn() => $create->invoke($controller, $series));
-check(!str_contains($next->getDescription(), 'OTHER PROJECT NOTES'), 'Description from another project leaked into the new loan report.');
+check($next->getDescription() === null, 'A report for another project must start with an empty description.');
 check(!$sync->apply($previous, true) && $previous->getStartedAt() === null, 'Manual project report was changed.');
 $project->applyTmsSource('loans', '10', ['record' => ['LoanIn' => null]], new DateTimeImmutable());
 $unknown = new Report($series);

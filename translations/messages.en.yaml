@@ -164,6 +164,7 @@ tms_sync:
   missing_project: 'No longer present in TMS; report history retained'
   missing_link: 'This object link is no longer present in TMS'
   source_status: 'Status in TMS'
+  mnemonic: Mnemonic
   display_date: 'Date description in TMS'
   incoming: 'Incoming loan'
   outgoing: 'Outgoing loan'
@@ -294,6 +295,20 @@ reports:
   tab_measurements: Measurements
   number_of_parts: 'Number of parts'
   measurement_part: 'Part %number%'
+  whole_work: Complete work
+  part_name: Part name
+  measurement_description: Measurement description (optional)
+  measurement_source: 'Measurements marked TMS are updated via the Datahub. You can fill in missing values.'
+  linked_measurements: 'The Datahub links %count% parts. You can add more parts.'
+  manual_measurement: Manual entry
+  mount_sheet: Mount sheet
+  plate_mark: Plate mark
+  check_measurement: 'Check this manual entry. The source measurement could not be matched reliably or the values differ.'
+  measured_component: Component
+  with_base: Including base
+  base_measurements: Base
+  footprint: Footprint
+  other_measurements: Other measurements
   measurements: Measurements
   section: Section
   section_materials: Materials

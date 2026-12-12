@@ -10,6 +10,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const navigationLinks = [
         document.querySelector('[data-report-back-link]'),
         document.querySelector('[data-report-preview-link]'),
+        document.querySelector('[data-report-link-project]'),
     ].filter(Boolean);
     const intervalMs = parseInt(form.dataset.reportAutosaveInterval || '120000', 10);
     const url = form.dataset.reportAutosaveUrl;

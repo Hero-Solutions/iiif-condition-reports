@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 // Isolated in-memory database and disposable local files. No app bootstrap or network.
 use App\Controller\ReportController;
-use App\Entity\{Annotation, DamageCase, ObjectImageVersion, ObjectRecord, Project, Report, ReportDocument, ReportImage, ReportMainImage, ReportSeries};
-use App\Service\{MainImageHistory, ProjectReportDefaults, ReportDocumentStorage, ReportImageStorage, ReportMeasurementDefaults};
+use App\Entity\{Actor, Annotation, DamageCase, ObjectImageVersion, ObjectRecord, Project, ProjectActor, ProjectObject, ProjectObjectActor, Report, ReportActor, ReportDocument, ReportImage, ReportMainImage, ReportSeries};
+use App\Service\{MainImageHistory, ProjectReportDefaults, ReportDocumentStorage, ReportImageStorage, ReportMeasurementDefaults, ReportMeasurementSync, TmsReportSync};
 use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\{EntityManager, ORMSetup};
 use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
@@ -47,13 +47,23 @@ $firstLoan = new Project('First loan', Project::TYPE_LOAN);
 $secondLoan = new Project('Second loan', Project::TYPE_LOAN);
 $firstSeries = new ReportSeries($object, '', $firstLoan);
 $secondSeries = new ReportSeries($object, '', $secondLoan);
-$source = (new Report($firstSeries, Report::TYPE_INCOMING_CONDITION))->setData(['condition' => 'Fixture condition']);
+$link = new ProjectObject($secondLoan, $object);
+$projectActor = new Actor('Current project actor');
+$objectActor = new Actor('Current object actor');
+$source = (new Report($firstSeries))->setCustomType('Previous inspection')
+    ->setReason('other')->setCustomReason('Previous reason')->setDescription('Previous notes')
+    ->setStartedAt(new DateTimeImmutable('2020-01-01'))->setEndedAt(new DateTimeImmutable('2020-02-01'))
+    ->setReceiptAt(new DateTimeImmutable('2020-01-02'))->setData(['condition' => 'Fixture condition']);
+$actor = new Actor('Previous report actor', Actor::TYPE_UNKNOWN);
+$assignment = new ReportActor($source, $actor);
 $source->finalize(null);
 $photo = (new ReportImage($source, '/uploads/reports/images/photo.jpg'))
     ->setThumbnailPath('/uploads/reports/images/thumb.jpg')->setOriginalName('detail.jpg');
 $schema = new ReportImage($source, '/schema.svg', ReportImage::SOURCE_SCHEMA);
 $document = (new ReportDocument($source, '/uploads/reports/documents/notes.txt', 'notes.txt', 'text/plain'))
     ->setSection(ReportDocument::SECTION_RECOMMENDATIONS);
+$basicDocument = (new ReportDocument($source, '/uploads/reports/documents/receipt.txt', 'receipt.txt', 'text/plain'))
+    ->setSection(ReportDocument::SECTION_BASIS);
 $case = (new DamageCase($source, 'scratch', 'Scratch'))->setLegendNote('Fixture legend')->setStrokeWidth(4);
 $removedCase = (new DamageCase($source, 'tear', 'Tear'))->delete();
 $annotation = (new Annotation($source, $case, 'report-image', 'detail'))
@@ -66,7 +76,8 @@ $version = new ObjectImageVersion($object, str_repeat('a', 64), [], [
     ['key' => 'main:1', 'image_url' => 'https://images.invalid/front.jpg', 'thumbnail_url' => ''],
     ['key' => 'main:2', 'image_url' => 'https://images.invalid/back.jpg', 'thumbnail_url' => ''],
 ]);
-foreach ([$object, $firstLoan, $secondLoan, $firstSeries, $secondSeries, $source, $photo, $schema, $document,
+foreach ([$object, $firstLoan, $secondLoan, $firstSeries, $secondSeries, $source, $actor, $assignment, $photo, $schema, $document, $basicDocument,
+    $link, $projectActor, $objectActor, new ProjectActor($secondLoan, $projectActor), new ProjectObjectActor($link, $objectActor),
     $case, $removedCase, $annotation, $mainAnnotation, $schemaAnnotation, $removedAnnotation, $removedCaseAnnotation,
     $version, new ReportMainImage($source, $version)] as $entity) {
     $manager->persist($entity);
@@ -88,7 +99,8 @@ $directory = __DIR__ . '/report-follow-up-fixture-' . bin2hex(random_bytes(6));
 mkdir($directory);
 $history = new MainImageHistory($manager);
 foreach (['entityManager' => $manager, 'mainImages' => $history, 'projectReportDefaults' => new ProjectReportDefaults(),
-    'measurementDefaults' => new ReportMeasurementDefaults(), 'reportImageStorage' => new ReportImageStorage($directory, $root),
+    'tmsReportSync' => new TmsReportSync($manager, '8369', 'KMSKA'),
+    'measurementSync' => new ReportMeasurementSync($manager, new ReportMeasurementDefaults()), 'reportImageStorage' => new ReportImageStorage($directory, $root),
     'reportDocumentStorage' => new ReportDocumentStorage($directory)] as $property => $value) {
     $reflection->getProperty($property)->setValue($controller, $value);
 }
@@ -98,18 +110,28 @@ $request->setLocale('nl');
 $reports = $manager->getRepository(Report::class);
 $images = $manager->getRepository(ReportImage::class);
 $documents = $manager->getRepository(ReportDocument::class);
+$actors = $manager->getRepository(ReportActor::class);
 $annotations = $manager->getRepository(Annotation::class);
 
 try {
-    foreach (['photo.jpg' => 'Photo', 'thumb.jpg' => 'Thumbnail', 'notes.txt' => 'Document'] as $name => $content) {
+    foreach (['photo.jpg' => 'Photo', 'thumb.jpg' => 'Thumbnail', 'notes.txt' => 'Document', 'receipt.txt' => 'Receipt'] as $name => $content) {
         file_put_contents($directory . '/' . $name, $content);
     }
 
     $response = $controller->new($firstSeries->getId(), $request);
     $draft = $reports->findOneBy(['series' => $firstSeries, 'status' => Report::STATUS_ACTIVE]);
-    check($draft?->getBasedOnReport() === $source && $draft->getData() === $source->getData(), 'Previous report fields were lost.');
-    check($draft->getType() === Report::TYPE_INCOMING_CONDITION, 'Existing phase defaults changed.');
+    check($draft?->getBasedOnReport() === $source && array_diff_key($draft->getData(), ['measurement_groups' => true]) === $source->getData(), 'Previous report fields were lost.');
+    check(!$draft->hasSelectedType() && $draft->getCustomType() === null, 'A follow-up must start without a report type.');
+    check($draft->getReason() === null && $draft->getCustomReason() === null && $draft->getReceiptAt() === null
+        && $draft->getDescription() === null && $draft->getEndedAt() === null, 'Previous basic details carried over.');
+    check($actors->count(['report' => $draft]) === 0 && $actors->count(['report' => $source]) === 1, 'Previous report actors must stay with the source.');
+    check($documents->count(['report' => $draft]) === 1 && $documents->count(['report' => $source]) === 2
+        && file_get_contents($directory . '/receipt.txt') === 'Receipt', 'Basic documents must stay with the source.');
+    $draft->setDescription('New draft notes');
+    $manager->persist(new ReportActor($draft, $actor));
+    $manager->flush();
     check($controller->new($firstSeries->getId(), $request)->getTargetUrl() === $response->getTargetUrl(), 'Retry created another draft.');
+    check($draft->getDescription() === 'New draft notes' && $actors->count(['report' => $draft]) === 1, 'Reopening an existing draft cleared its contents.');
 
     $photoCopy = $images->findOneBy(['report' => $draft, 'source' => ReportImage::SOURCE_UPLOAD]);
     $schemaCopy = $images->findOneBy(['report' => $draft, 'source' => ReportImage::SOURCE_SCHEMA]);
@@ -137,11 +159,16 @@ try {
     $controller->new($secondSeries->getId(), $request);
     $next = $reports->findOneBy(['series' => $secondSeries, 'status' => Report::STATUS_ACTIVE]);
     check($next?->getBasedOnReport() === $draft && $next->getProject() === $secondLoan, 'A new project did not use the latest report of the object.');
+    check(!$next->hasSelectedType() && $next->getDescription() === null, 'Previous report type or notes leaked across projects.');
+    check($actors->count(['report' => $next]) === 2
+        && $actors->count(['report' => $next, 'actor' => $projectActor]) === 1
+        && $actors->count(['report' => $next, 'actor' => $objectActor]) === 1, 'Only current project and object actors should be assigned.');
     check($annotations->count(['report' => $next]) === 2 && !$annotation->isDeleted(), 'Restored damage returned or the original report changed.');
     check($images->count(['report' => $next]) === 2 && $documents->count(['report' => $next]) === 1, 'Attachments did not carry over across projects.');
 
     $next->finalize(null);
-    $manager->persist(new ReportDocument($next, '/uploads/reports/documents/missing.txt', 'missing.txt', 'text/plain'));
+    $manager->persist((new ReportDocument($next, '/uploads/reports/documents/missing.txt', 'missing.txt', 'text/plain'))
+        ->setSection(ReportDocument::SECTION_RECOMMENDATIONS));
     $manager->flush();
     $filesBefore = glob($directory . '/*');
     try {

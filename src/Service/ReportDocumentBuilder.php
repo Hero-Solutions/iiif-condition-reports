@@ -98,7 +98,10 @@ final class ReportDocumentBuilder
 
         $measurements = $definition['measurements'] ?? [];
 
-        if (is_array($measurements)) {
+        if (isset($data['measurement_groups'])) {
+            array_push($rows, ...$this->groupedMeasurements($data['measurement_groups']));
+        } elseif (is_array($measurements)) {
+            // Finalized reports from before grouped measurements keep their original rendering.
             $measurement = $this->measurementRow($measurements, $data, 'Measurements');
             if ($measurement !== null) {
                 $rows[] = $measurement;
@@ -138,11 +141,45 @@ final class ReportDocumentBuilder
         ];
     }
 
-    /**
-     * @param array<string, mixed> $group
-     * @param array<string, mixed> $data
-     * @return array{label: string, values: list<string>}|null
-     */
+    private function groupedMeasurements(array $groups): array
+    {
+        $rows = [];
+        foreach ($groups as $number => $group) {
+            $title = $number === 0 ? $this->translator->trans('reports.whole_work')
+                : $this->translator->trans('reports.measurement_part', ['%number%' => $number]);
+            $title = implode(' — ', array_filter([$title, $group['inventory'], $group['name']], 'strlen'));
+            $start = count($rows);
+            foreach ($group['rows'] as $reading) {
+                $values = $reading['source'] + $reading['manual'];
+                $items = ['height' => 'Height', 'width' => 'Width'];
+                if (isset($values['depth'])) {
+                    $items['depth'] = 'Depth';
+                }
+                $items += ['diameter' => 'Diameter', 'weight' => 'Weight'];
+                $row = $this->measurementRow(['items' => $items], $values, '');
+                if ($row === null && empty($values['description'])) {
+                    continue;
+                }
+                $labels = [$title];
+                if ($reading['kind'] !== 'Measurements') {
+                    $labels[] = $this->translator->trans($reading['kind']);
+                }
+                if (isset($values['description'])) {
+                    $labels[] = $values['description'];
+                }
+                if (isset($reading['review'])) {
+                    $labels[] = trim($this->translator->trans('reports.manual_measurement') . ' ' . $reading['review']);
+                }
+                $rows[] = ['label' => implode(' — ', $labels), 'values' => $row['values'] ?? []];
+            }
+            if ($number > 0 && $start === count($rows) && ($group['name'] !== '' || $group['inventory'] !== '')) {
+                $rows[] = ['label' => $title, 'values' => []];
+            }
+        }
+
+        return $rows;
+    }
+
     private function measurementRow(array $group, array $data, string $fallbackLabel): ?array
     {
         $dimensions = [];
@@ -161,7 +198,7 @@ final class ReportDocumentBuilder
                 if ($name === 'type') {
                     $label = $specification = (string) $value;
                 } else {
-                    $unit = str_starts_with($name, 'weight') ? ' kg' : '';
+                    $unit = str_starts_with($name, 'weight') ? ' kg' : ($name === 'diameter' ? ' cm' : '');
                     $values[] = $this->translation($fieldLabel) . ': ' . $value . $unit;
                 }
             }

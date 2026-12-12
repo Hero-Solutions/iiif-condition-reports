@@ -12,9 +12,7 @@ use App\Entity\DamageCase;
 use App\Entity\OrganizationContact;
 use App\Entity\ObjectRecord;
 use App\Entity\Project;
-use App\Entity\ProjectActor;
 use App\Entity\ProjectObject;
-use App\Entity\ProjectObjectActor;
 use App\Entity\Report;
 use App\Entity\ReportActor;
 use App\Entity\ReportDocument;
@@ -34,6 +32,7 @@ use App\Service\ReportTitleFormatter;
 use App\Service\ReportPdfRenderer;
 use App\Service\ReportImageStorage;
 use App\Service\ReportMeasurementDefaults;
+use App\Service\ReportMeasurementSync;
 use App\Service\TmsReportSync;
 use App\Value\ActorRole;
 use Doctrine\DBAL\LockMode;
@@ -65,7 +64,7 @@ final class ReportController extends AbstractController
         private readonly ReportDocumentStorage $reportDocumentStorage,
         private readonly FrameSchemaCatalog $frameSchemaCatalog,
         private readonly ReportTitleFormatter $reportTitles,
-        private readonly ReportMeasurementDefaults $measurementDefaults,
+        private readonly ReportMeasurementSync $measurementSync,
         private readonly MainImageHistory $mainImages,
         private readonly TmsReportSync $tmsReportSync,
     ) {
@@ -819,6 +818,8 @@ final class ReportController extends AbstractController
             'series' => $report->getSeries(),
             'object' => $report->getObjectRecord(),
             'definition' => $definition,
+            'measurement_template' => ReportMeasurementDefaults::blankPart($report->getObjectRecord()),
+            'linked_parts' => ReportMeasurementDefaults::linkedCount($report->getData()['measurement_groups'] ?? []),
             'report_types' => Report::typeChoices(),
             'report_reasons' => $this->formDefinition->reasonChoices(),
             'report_actors' => $reportActors,
@@ -862,13 +863,13 @@ final class ReportController extends AbstractController
             ->setReceiptAt($this->requestDate($request, 'receipt_at'));
         $report->setStartedAt($this->requestDate($request, 'started_at'));
         $report->setEndedAt($this->requestDate($request, 'ended_at'));
-        $report->setData($data);
+        $report->setData(ReportMeasurementDefaults::submitted($report->getObjectRecord(), $report->getData(), $data));
     }
 
     private function createDraft(ReportSeries $series): Report
     {
         $previousReport = $this->latestReportForObject($series->getObjectRecord());
-        $report = new Report($series, $previousReport?->getType() ?? Report::TYPE_OTHER);
+        $report = new Report($series);
         $report->setStartedAt(new \DateTimeImmutable('today'));
         $projectDefaults = $series->getProject() instanceof Project
             ? $this->projectReportDefaults->for($series->getProject(), $series->getObjectRecord())
@@ -879,42 +880,16 @@ final class ReportController extends AbstractController
             $report->setCreatedById($user->getId());
         }
 
-        if ($previousReport instanceof Report) {
-            $report
-                ->setBasedOnReport($previousReport)
-                ->setCustomType($previousReport->getCustomType())
-                ->setDescription($series->getProject()?->getTmsId() !== null && $previousReport->getProject() !== $series->getProject()
-                    ? null : $previousReport->getDescription())
-                ->setReason($previousReport->getReason())
-                ->setCustomReason($previousReport->getCustomReason())
-                ->setReceiptAt($previousReport->getReceiptAt())
-                ->setData(array_replace($projectDefaults, $previousReport->getData()));
-        } else {
-            $report
-                ->setDescription($series->getDescription())
-                ->setData($projectDefaults);
-        }
-
-        // New reports use the latest source measurements; existing reports keep their snapshot.
-        $report->setData(array_replace_recursive(
-            $report->getData(),
-            $this->measurementDefaults->for($series->getObjectRecord()),
+        $report->setBasedOnReport($previousReport);
+        $report->setData($this->measurementSync->data(
+            $series->getObjectRecord(),
+            array_replace($projectDefaults, $previousReport?->getData() ?? []),
         ));
 
         $this->entityManager->persist($report);
-        $copiedActorKeys = [];
 
-        if ($previousReport instanceof Report) {
-            $this->copyReportActors($previousReport, $report, $copiedActorKeys);
-        }
-
-        $this->copyProjectActors($report, $copiedActorKeys);
-        $this->copyProjectObjectActors($report, $copiedActorKeys);
-
-        if ($series->getProject()?->getTmsId() !== null) {
-            // Make the copied assignments available for deduplication within the draft transaction.
-            $this->entityManager->flush();
-            $this->tmsReportSync->apply($report, true);
+        if ($series->getProject() !== null) {
+            $this->tmsReportSync->apply($report, new: true);
         }
 
         return $report;
@@ -945,6 +920,9 @@ final class ReportController extends AbstractController
         }
 
         foreach ($this->reportDocuments($source) as $document) {
+            if ($document->getSection() === ReportDocument::SECTION_BASIS) {
+                continue;
+            }
             $path = $this->reportDocumentStorage->copy($document->getPath());
             if ($path !== $document->getPath()) {
                 $copiedDocuments[] = $path;
@@ -1014,132 +992,6 @@ final class ReportController extends AbstractController
             ->setMaxResults(1)
             ->getQuery()
             ->getOneOrNullResult();
-    }
-
-    /**
-     * @param array<string, true> $copiedActorKeys
-     */
-    private function copyReportActors(Report $sourceReport, Report $targetReport, array &$copiedActorKeys): void
-    {
-        foreach ($this->reportActors($sourceReport) as $sourceActor) {
-            // For TMS projects, use today's project/object assignments, not a previous loan's parties.
-            if ($targetReport->getProject()?->getTmsId() !== null && $sourceActor->getActor()->getTmsKey() !== null) {
-                continue;
-            }
-            $this->copyActorToReport(
-                $targetReport,
-                $sourceActor->getActor(),
-                $sourceActor->getContactPerson(),
-                $sourceActor->getRole(),
-                $sourceActor->getCustomRole(),
-                $copiedActorKeys,
-            );
-        }
-    }
-
-    /**
-     * @param array<string, true> $copiedActorKeys
-     */
-    private function copyProjectActors(Report $report, array &$copiedActorKeys): void
-    {
-        $project = $report->getProject();
-
-        if (!$project instanceof Project) {
-            return;
-        }
-
-        $actors = $this->entityManager
-            ->getRepository(ProjectActor::class)
-            ->findBy(['project' => $project], ['createdAt' => 'ASC', 'id' => 'ASC']);
-
-        foreach ($actors as $sourceActor) {
-            if ($sourceActor->isTmsPresent() === false) continue;
-            $this->copyActorToReport(
-                $report,
-                $sourceActor->getActor(),
-                $sourceActor->getContactPerson(),
-                $sourceActor->getRole(),
-                $sourceActor->getCustomRole(),
-                $copiedActorKeys,
-            );
-        }
-    }
-
-    /**
-     * @param array<string, true> $copiedActorKeys
-     */
-    private function copyProjectObjectActors(Report $report, array &$copiedActorKeys): void
-    {
-        $project = $report->getProject();
-
-        if (!$project instanceof Project) {
-            return;
-        }
-
-        $projectObject = $this->entityManager
-            ->getRepository(ProjectObject::class)
-            ->findOneBy([
-                'project' => $project,
-                'objectRecord' => $report->getObjectRecord(),
-            ]);
-
-        if (!$projectObject instanceof ProjectObject) {
-            return;
-        }
-
-        $actors = $this->entityManager
-            ->getRepository(ProjectObjectActor::class)
-            ->findBy(['projectObject' => $projectObject], ['createdAt' => 'ASC', 'id' => 'ASC']);
-
-        foreach ($actors as $sourceActor) {
-            if ($sourceActor->isTmsPresent() === false) continue;
-            $this->copyActorToReport(
-                $report,
-                $sourceActor->getActor(),
-                $sourceActor->getContactPerson(),
-                $sourceActor->getRole(),
-                $sourceActor->getCustomRole(),
-                $copiedActorKeys,
-            );
-        }
-    }
-
-    /**
-     * @param array<string, true> $copiedActorKeys
-     */
-    private function copyActorToReport(
-        Report $report,
-        Actor $actor,
-        ?OrganizationContact $contactPerson,
-        string $role,
-        ?string $customRole,
-        array &$copiedActorKeys,
-    ): void {
-        $key = $this->actorCopyKey($actor, $contactPerson, $role, $customRole);
-
-        if (isset($copiedActorKeys[$key])) {
-            return;
-        }
-
-        $copy = new ReportActor($report, $actor);
-        $copy
-            ->setContactPerson($contactPerson)
-            ->setRole($role)
-            ->setCustomRole($customRole)
-            ->normalizeCustomRole();
-
-        $this->entityManager->persist($copy);
-        $copiedActorKeys[$key] = true;
-    }
-
-    private function actorCopyKey(Actor $actor, ?OrganizationContact $contactPerson, string $role, ?string $customRole): string
-    {
-        return implode('|', [
-            (string) $actor->getId(),
-            (string) ($contactPerson?->getId() ?? 0),
-            $role,
-            $customRole ?? '',
-        ]);
     }
 
     /**

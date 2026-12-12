@@ -111,7 +111,7 @@ final class TmsProjectSync
                     }
                     $columns = match ($dataset) {
                         'exhibitions' => ['ExhibitionID', 'ProjectNumber', 'ExhTitle', 'DisplayDate'],
-                        'loans' => ['LoanID', 'LoanNumber', 'LoanIn', 'Description', 'BeginISODate', 'EndISODate', 'LoanStatus'],
+                        'loans' => ['LoanID', 'LoanNumber', 'LoanIn', 'Mnemonic', 'Description', 'BeginISODate', 'EndISODate', 'LoanStatus'],
                         'objects' => ['ObjectID', 'ObjectNumber', 'ObjectName', 'Dated'],
                         'parties' => ['ConXrefDetailID', 'ConstituentID', 'NameID', 'AddressID', 'UnMasked',
                             'DisplayName', 'Role', 'RoleTypeID', 'Active', 'Displayed', 'AddressActive',
@@ -306,16 +306,21 @@ final class TmsProjectSync
                 if ($reference !== null && mb_strlen($reference) > 100) {
                     throw new UnexpectedValueException('Te lang referentienummer voor TMS-project ' . $id);
                 }
-                $title = $this->text($row, $isLoan ? 'Description' : 'ExhTitle')
-                    ?? $reference ?? ($isLoan ? 'Bruikleen ' : 'Tentoonstelling ') . $id;
+                $loanParties = $isLoan ? $this->readRows($files, 'parties', $parties['81'][$id] ?? []) : [];
+                $title = $isLoan ? $this->loanTitle($row, $reference, $loanParties) : $this->text($row, 'ExhTitle');
+                $title ??= $reference ?? ($isLoan ? 'Bruikleen ' : 'Tentoonstelling ') . $id;
                 [$startDate, $endDate] = $isLoan
                     ? [$this->date($row, 'BeginISODate'), $this->date($row, 'EndISODate')]
                     : $this->dateRange($row, 'DisplayDate');
-                $values = ['title' => mb_substr($title, 0, 255),
+                $values = ['title' => trim(mb_substr($title, 0, 255)),
                     'type' => $isLoan ? Project::TYPE_LOAN : Project::TYPE_EXHIBITION,
                     'referenceCode' => $reference, 'description' => $isLoan ? $this->text($row, 'Description') : null,
                     'startDate' => $startDate, 'endDate' => $endDate];
                 $previous = $project->getTmsData()['mapped'] ?? null;
+                // Older imports saved truncated titles before Project::setTitle() trimmed them.
+                if (isset($previous['title'])) {
+                    $previous['title'] = trim($previous['title']);
+                }
                 $this->mergeFields($project, $values, $previous);
                 // Use the effective project dates, including any preserved local corrections.
                 $status = $this->projectStatus($project, $today);
@@ -330,7 +335,7 @@ final class TmsProjectSync
                 $project->applyTmsSource($dataset, $id, ['record' => $row, 'mapped' => $values,
                     'loan_ids' => $isLoan ? [] : array_values(array_unique(array_map(fn(array $link): string => $this->id($link, 'LoanID'), $this->readRows($files, 'exhibition_loans', $exhibitionLoans[$id] ?? [])))),
                     'exhibition_ids' => $isLoan ? array_values(array_unique($loanExhibitions[$id] ?? [])) : [],
-                    'parties' => $isLoan ? $this->readRows($files, 'parties', $parties['81'][$id] ?? []) : [],
+                    'parties' => $loanParties,
                     'documents' => $isLoan ? $this->readRows($files, 'documents', $documents['81'][$id] ?? []) : [],
                     'shipments' => $isLoan ? $this->readRows($files, 'shipments', $shipments[$id] ?? []) : [],
                     'import_id' => $importId], $at);
@@ -440,6 +445,37 @@ final class TmsProjectSync
     {
         $text = trim($row[$key] ?? '');
         return $text === '' ? null : $text;
+    }
+
+    private function loanTitle(array $loan, ?string $reference, array $parties): ?string
+    {
+        $mnemonic = $this->text($loan, 'Mnemonic');
+        if ($loan['LoanIn'] !== '0' && $mnemonic !== null && mb_strtolower($mnemonic) !== mb_strtolower($reference ?? '')) {
+            return $mnemonic;
+        }
+
+        // RoleTypeID 17/18 can also identify contacts. Only use the actual lender or borrower.
+        $roles = match ($loan['LoanIn']) {
+            '1' => ['bruikleengever', 'lender'],
+            '0' => ['bruikleennemer', 'borrower'],
+            default => [],
+        };
+        $primaryId = $this->text($loan, 'PrimaryConXrefID');
+        $names = $primaryNames = [];
+        foreach ($parties as $party) {
+            if ($party['Active'] !== '1' || $party['Displayed'] !== '1'
+                || !in_array(mb_strtolower(trim($party['Role'] ?? '')), $roles, true)) {
+                continue;
+            }
+            $name = $this->text($party, 'DisplayName');
+            if ($name === null) continue;
+            $names[$name] = $name;
+            if ($primaryId !== null && $primaryId !== '0' && ($party['ConXrefID'] ?? null) === $primaryId) {
+                $primaryNames[$name] = $name;
+            }
+        }
+        if (count($primaryNames) === 1) return reset($primaryNames);
+        return count($names) === 1 ? reset($names) : null;
     }
 
     private function date(array $row, string $key): ?string

@@ -60,7 +60,7 @@ const makePart = number => {
     return part;
 };
 
-function setup(total = '0', saved = []) {
+function setup(total = '0', saved = [], options = {}) {
     const document = new Element('document');
     const form = new Element('form');
     const count = input('report_data[number_of_parts]', 'integer');
@@ -68,6 +68,7 @@ function setup(total = '0', saved = []) {
     const whole = input('report_data[height_full]');
     whole.value = '100';
     const container = new Element();
+    Object.assign(container.dataset, options);
     document.append(form);
     form.append(count);
     form.append(whole);
@@ -144,4 +145,18 @@ assert.equal(fixture.container.children.length, 3);
 const sparse = setup('3', [1, 3]);
 assert.deepEqual(sparse.container.children.map(part => part.dataset.measurementPart), ['1', '2', '3'], 'Fill gaps in saved parts in numerical order.');
 assert.equal(new Set(sparse.payload().keys()).size, 8, 'Each part needs independent field names.');
+const single = setup('1', [], {minimumParts: '2', linkedParts: '0'});
+assert.equal(single.container.children.length, 0, 'Only show the work itself for one part.');
+single.changeCount('2');
+assert.equal(single.container.children.length, 2);
+const linked = setup('3', [1, 2, 3], {minimumParts: '1', linkedParts: '3'});
+linked.changeCount('1');
+linked.count.dispatchEvent(new Event('change'));
+assert.equal(linked.count.value, '3');
+assert.equal(linked.container.children.length, 3, 'Linked parts cannot be removed by reducing the count.');
+const optional = linked.container.children[0].children[0];
+optional.name = 'report_data[measurement_groups][1][rows][0][depth]';
+assert.equal(linked.payload().has(optional.name), false, 'Skip untouched empty measurements in large series.');
+optional.dispatchEvent(new Event('input', {bubbles: true}));
+assert.equal(linked.payload().get(optional.name), '', 'Send explicit clears to autosave.');
 console.log('PASS: dynamic part count, preserved values, independent fields, removal from payload, numeric validation and decimal normalization.');

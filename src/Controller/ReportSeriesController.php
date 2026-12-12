@@ -9,6 +9,7 @@ use App\Entity\Project;
 use App\Entity\ProjectObject;
 use App\Entity\Report;
 use App\Entity\ReportSeries;
+use App\Service\TmsReportSync;
 use Doctrine\ORM\EntityManagerInterface;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\Request;
@@ -19,6 +20,7 @@ final class ReportSeriesController extends AbstractController
 {
     public function __construct(
         private readonly EntityManagerInterface $entityManager,
+        private readonly TmsReportSync $reportSync,
     ) {
     }
 
@@ -136,8 +138,7 @@ final class ReportSeriesController extends AbstractController
             if (!$project instanceof Project) {
                 $error = 'reports.invalid_project';
             } else {
-                $report->setSeries($this->seriesFor($object, $project));
-                $this->entityManager->flush();
+                $this->linkReports($object, $project, [$report]);
                 $this->addFlash('success', 'reports.project_linked');
 
                 return $this->redirectToRoute('reports_edit', [
@@ -200,18 +201,11 @@ final class ReportSeriesController extends AbstractController
             $selectedIds = array_map('intval', $request->request->all('report_ids'));
             $selectedIds = array_values(array_filter($selectedIds, static fn (int $id): bool => $id > 0));
 
-            if ($selectedIds === []) {
+            $selected = array_filter($reports, static fn (Report $report): bool => in_array($report->getId(), $selectedIds, true));
+            if ($selected === []) {
                 $error = 'reports.select_report_to_link';
             } else {
-                $series = $this->seriesFor($object, $project);
-
-                foreach ($reports as $unlinkedReport) {
-                    if (in_array($unlinkedReport->getId(), $selectedIds, true)) {
-                        $unlinkedReport->setSeries($series);
-                    }
-                }
-
-                $this->entityManager->flush();
+                $this->linkReports($object, $project, $selected);
                 $this->addFlash('success', 'reports.project_linked');
 
                 return $this->redirectToRoute('projects_edit', [
@@ -246,6 +240,19 @@ final class ReportSeriesController extends AbstractController
             '_locale' => $request->getLocale(),
             'seriesId' => $series->getId(),
         ]);
+    }
+
+    /** @param Report[] $reports */
+    private function linkReports(ObjectRecord $object, Project $project, array $reports): void
+    {
+        $this->entityManager->wrapInTransaction(function () use ($object, $project, $reports): void {
+            $series = $this->seriesFor($object, $project);
+            foreach ($reports as $report) {
+                $this->reportSync->link($report, $series);
+                // A following report can reuse the institution actor created for this one.
+                $this->entityManager->flush();
+            }
+        });
     }
 
     private function seriesFor(ObjectRecord $object, ?Project $project): ReportSeries

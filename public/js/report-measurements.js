@@ -5,11 +5,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!count || !container || !template) return;
 
     const minimumParts = Number(container.dataset.minimumParts || 1);
+    const linked = Number(container.dataset.linkedParts || 0);
     // Keep detached parts so correcting the count does not erase work in this editor.
     const parts = new Map(Array.from(container.children, part => [Number(part.dataset.measurementPart), part]));
 
     const update = () => {
-        const total = Number(count.value || 0);
+        const total = Math.max(linked, Number(count.value || 0));
         if (!Number.isSafeInteger(total) || total < 0) return;
 
         const visibleCount = total >= minimumParts ? total : 0;
@@ -35,4 +36,22 @@ document.addEventListener('DOMContentLoaded', () => {
     count.addEventListener('input', update);
     count.addEventListener('change', update);
     update();
+    if (container.dataset.linkedParts === undefined) return;
+
+    count.addEventListener('change', () => {
+        if (Number(count.value) < linked) count.value = String(linked);
+    });
+
+    // Large series can exceed PHP's input limit. Omit untouched empty cells,
+    // but always send explicit clears, also after an earlier autosave.
+    const edited = new Set();
+    count.form?.addEventListener('input', event => edited.add(event.target.name));
+    count.form?.addEventListener('formdata', event => {
+        for (const [name, value] of [...event.formData]) {
+            if (name.startsWith('report_data[measurement_groups]') && name.includes('[rows]')
+                && value === '' && !edited.has(name)) {
+                event.formData.delete(name);
+            }
+        }
+    });
 });

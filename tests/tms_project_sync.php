@@ -5,7 +5,6 @@ declare(strict_types=1);
 // Deliberately bypass vendor/autoload.php, kernel, .env and any native HTTP transport.
 use App\Command\SyncTmsProjectsCommand;
 use App\Entity\{Actor, ProjectActor, ProjectObjectActor, ReportActor, ObjectLogEntry, ObjectRecord, Project, ProjectObject, Report, ReportSeries};
-use App\Controller\ReportController;
 use App\Value\ActorRole;
 use App\Service\{ObjectChangeLogger, TmsApiClient, TmsProjectSync, TmsActorSync, TmsReportSync};
 use Doctrine\DBAL\DriverManager;
@@ -49,7 +48,8 @@ function datasets(): array
 {
     return [
         'exhibitions' => [['ExhibitionID' => '10', 'ProjectNumber' => 'EX-01', 'ExhTitle' => 'Test exhibition', 'DisplayDate' => 'voorjaar 2027']],
-        'loans' => [['LoanID' => '10', 'LoanNumber' => 'LN-01', 'LoanIn' => '1', 'Description' => 'Test loan',
+        'loans' => [['LoanID' => '10', 'LoanNumber' => 'LN-01', 'LoanIn' => '1',
+            'Mnemonic' => '  Example & Co  ', 'Description' => 'Photography notes',
             'BeginISODate' => '20270105', 'EndISODate' => '2027-02-06', 'LoanStatus' => 'Closed']],
         'objects' => [
             ['ObjectID' => '100', 'ObjectNumber' => '0001', 'ObjectName' => 'TMS object', 'Dated' => '1917'],
@@ -147,6 +147,8 @@ try {
     $object = $em->getRepository(ObjectRecord::class)->findOneBy(['tmsId' => '101']);
     $datahub = $em->find(ObjectRecord::class, $datahubId);
     check($loan !== null && $exhibition !== null && $loan->getId() !== $exhibition->getId(), 'Loan and exhibition ID spaces must remain separate.');
+    check($loan->getTitle() === 'Example & Co' && $loan->getDescription() === 'Photography notes', 'Use the loan mnemonic as title and keep photography notes separate.');
+    check($exhibition->getTitle() === 'Test exhibition', 'Exhibitions must still use ExhTitle.');
     check($loan->getStartDate()?->format('Y-m-d') === '2027-01-05' && $loan->getEndDate()?->format('Y-m-d') === '2027-02-06', 'Full ISO dates were not imported.');
     $today = new DateTimeImmutable('today', new DateTimeZone('Europe/Brussels'));
     $expectedStatus = $today->format('Y-m-d') < '2027-01-05' ? Project::STATUS_PLANNED
@@ -175,6 +177,7 @@ try {
     $em->persist($manualLink);
     $em->flush();
     $loanId = $loan->getId(); $objectId = $object->getId(); $linkId = $link->getId(); $reportId = $report->getId();
+    $fixture['data']['loans'][0]['Mnemonic'] = 'Updated lender';
     $fixture['data']['loans'][0]['Description'] = 'Changed upstream';
     $fixture['data']['loans'][0]['LoanNumber'] = 'LN-02';
     $fixture['data']['object_titles'][1]['Title'] = 'Changed incoming title';
@@ -184,6 +187,7 @@ try {
     $loan = $em->find(Project::class, $loanId);
     $object = $em->find(ObjectRecord::class, $objectId);
     check($loan->getTitle() === 'Local override' && $loan->getReferenceCode() === 'LN-02' && $loan->getDescription() === 'Changed upstream', 'Preserve overrides while refreshing unchanged source-owned fields.');
+    check($loan->getTmsData()['mapped']['title'] === 'Updated lender', 'Keep the new source title even when a local title takes precedence.');
     check($loan->getStatus() === Project::STATUS_COMPLETED && $loan->getEnvironmentalCondition('temperature') === '20 C', 'Preserve local workflow and conditions.');
     check($object->getTitle() === 'Changed incoming title' && $object->getSyncStatus() === ObjectRecord::SYNC_SYNCED, 'Refresh TMS object without treating the sync as a manual edit.');
     check(count($object->getTmsData()['documents']) === 1 && $object->getTmsData()['documents'][0]['MediaXrefID'] === '0', 'Repeated import duplicated or lost the document with MediaXrefID zero.');
@@ -234,7 +238,7 @@ try {
     // HTTP failure, manifest configuration change, limited scope and malformed data never leave partial changes.
     foreach (['failure', 'invalid_json', 'internal_failure', 'changed', 'scope', 'orphan', 'duplicate', 'collision', 'bad_limit', 'missing_column', 'missing_dataset',
         'zero_object_id', 'zero_title_parent', 'duplicate_zero_title', 'invalid_title_id', 'negative_title_id', 'null_title_id', 'empty_title_id', 'missing_title_id',
-        'zero_document_parent', 'duplicate_zero_document', 'actor_conflict'] as $scenario) {
+        'zero_document_parent', 'duplicate_zero_document', 'actor_conflict', 'missing_mnemonic'] as $scenario) {
         $badEm = manager();
         $old = new Project('Previously imported', Project::TYPE_LOAN);
         $old->applyTmsSource('loans', '99', ['record' => [], 'mapped' => []], new DateTimeImmutable('2020-01-01'));
@@ -257,6 +261,7 @@ try {
         if ($scenario === 'duplicate') $bad['data']['loans'][] = $bad['data']['loans'][0];
         if ($scenario === 'bad_limit') $bad['bad_limit'] = true;
         if ($scenario === 'missing_column') unset($bad['data']['loans'][0]['LoanNumber']);
+        if ($scenario === 'missing_mnemonic') unset($bad['data']['loans'][0]['Mnemonic']);
         if ($scenario === 'missing_dataset') unset($bad['data']['exhibitions']);
         if ($scenario === 'zero_object_id') $bad['data']['objects'][0]['ObjectID'] = '0';
         if ($scenario === 'zero_title_parent') $bad['data']['object_titles'][0]['ObjectID'] = '0';
@@ -409,18 +414,14 @@ try {
     check($assignment->getRole() === ActorRole::OTHER && $assignment->getCustomRole() === 'Local role', 'Local role override was lost.');
     $actorEm->clear();
 
-    // Exercise the real report inheritance methods with local entities, without constructing its clients.
-    $controller = (new ReflectionClass(ReportController::class))->newInstanceWithoutConstructor();
-    (new ReflectionProperty(ReportController::class, 'entityManager'))->setValue($controller, $actorEm);
+    // Use the same project defaults as report creation and linking.
+    $reportSync = new TmsReportSync($actorEm, '8369', 'Koninklijk Museum voor Schone Kunsten Antwerpen');
     $series = new ReportSeries($actorEm->find(ObjectRecord::class, $actorObjectId), '', $actorEm->find(Project::class, $actorLoanId));
     $report = new Report($series);
     $actorEm->persist($series); $actorEm->persist($report);
-    $keys = [];
-    foreach (['copyProjectActors', 'copyProjectObjectActors'] as $method) {
-        (new ReflectionMethod($controller, $method))->invokeArgs($controller, [$report, &$keys]);
-    }
+    $reportSync->apply($report, new: true);
     $actorEm->flush();
-    check($actorEm->getRepository(ReportActor::class)->count(['report' => $report]) === 6, 'New reports must inherit current project and object actors.');
+    check($actorEm->getRepository(ReportActor::class)->count(['report' => $report]) === 5, 'Expected three relevant imported actors, the manual courier and KMSKA.');
     // Finalized history keeps its old assignments; draft cleanup is tested separately.
     $report->finalize(null);
     $actorEm->flush();
@@ -430,16 +431,12 @@ try {
     check($actorEm->find(ProjectActor::class, $assignmentId)->isTmsPresent() === false, 'Disabled parties left source assignments active.');
     check($actorEm->find(ProjectActor::class, $manualAssignmentId)->isTmsPresent() === null, 'Source changes modified a manual assignment.');
     $oldReport = $actorEm->find(Report::class, $oldReportId);
-    check($actorEm->getRepository(ReportActor::class)->count(['report' => $oldReport]) === 6, 'Sync changed existing report assignments.');
+    check($actorEm->getRepository(ReportActor::class)->count(['report' => $oldReport]) === 5, 'Sync changed existing report assignments.');
     $newReport = new Report($oldReport->getSeries());
     $actorEm->persist($newReport);
-    $keys = [];
-    (new ReflectionMethod($controller, 'copyReportActors'))->invokeArgs($controller, [$oldReport, $newReport, &$keys]);
-    foreach (['copyProjectActors', 'copyProjectObjectActors'] as $method) {
-        (new ReflectionMethod($controller, $method))->invokeArgs($controller, [$newReport, &$keys]);
-    }
+    $reportSync->apply($newReport, new: true);
     $actorEm->flush();
-    check($actorEm->getRepository(ReportActor::class)->count(['report' => $newReport]) === 1, 'Stale TMS parties leaked from the previous report; local actors must remain.');
+    check($actorEm->getRepository(ReportActor::class)->count(['report' => $newReport]) === 2, 'Only the manual courier and KMSKA should remain available.');
     $actors['disabled'] = [];
     $actorSync->synchronize();
     check($actorEm->find(ProjectActor::class, $assignmentId)->isTmsPresent(), 'Returning source relation must reuse its assignment.');
@@ -614,6 +611,53 @@ try {
         $badEm->close();
     }
 
+    // Legacy imports stored the first 255 description characters before setTitle() trimmed them.
+    $titleEm = manager();
+    $titleState = state();
+    $oldTitle = str_repeat('x', 254) . "\n";
+    $legacy = (new Project())->setTitle($oldTitle);
+    $legacy->applyTmsSource('loans', '10', ['mapped' => ['title' => $oldTitle]], new DateTimeImmutable());
+    $titleEm->persist($legacy);
+    $titleEm->flush();
+    $titleSync = syncer($titleEm, $titleState, $directory);
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'Example & Co', 'Correct an old description title even when truncation left trailing whitespace.');
+    $sourceLoan = &$titleState['data']['loans'][0];
+    $sourceLoan['Mnemonic'] = ' ln-01 ';
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'Fictional lender', 'Replace a repeated reference with the lender, ignoring case and whitespace.');
+    $sourceLoan['Mnemonic'] = '   ';
+    $sourceLoan['PrimaryConXrefID'] = '72';
+    $borrower = party(['ConXrefID' => '72', 'ConXrefDetailID' => '602', 'ConstituentID' => '802',
+        'DisplayName' => 'Borrowing museum', 'Role' => 'Bruikleennemer', 'RoleTypeID' => '18']);
+    $other = array_replace($borrower, ['ConXrefID' => '73', 'ConXrefDetailID' => '603',
+        'ConstituentID' => '803', 'DisplayName' => 'Other museum']);
+    $titleState['data']['parties'] = [party(), $other, $borrower,
+        array_replace($borrower, ['ConXrefDetailID' => '604', 'UnMasked' => '0'])];
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'Fictional lender', 'Use the lender for an empty incoming mnemonic, even if a borrower is primary.');
+    $sourceLoan['LoanIn'] = '0';
+    $sourceLoan['Mnemonic'] = 'LN-99';
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'Borrowing museum', 'Use the primary borrower regardless of row order, repeated details or an incorrect outgoing mnemonic.');
+    $sourceLoan['PrimaryConXrefID'] = null;
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'LN-01', 'Use the own reference when multiple borrowers have no clear primary.');
+    $titleState['data']['parties'][1]['Active'] = '0';
+    $titleState['data']['parties'][] = array_replace($other, ['ConXrefDetailID' => '605', 'Displayed' => '0']);
+    $titleState['data']['parties'][] = array_replace($other, ['ConXrefDetailID' => '606', 'Role' => 'Contactpersoon']);
+    $titleState['data']['parties'][] = array_replace($other, ['ConXrefDetailID' => '607', 'DisplayName' => '  ']);
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'Borrowing museum', 'Use a single distinct borrower. Exclude hidden, inactive, unnamed and contact relations even with RoleTypeID 18.');
+    $titleState['disabled'] = ['parties'];
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'LN-01', 'Without parties an outgoing loan must use its own reference, never another code.');
+    $sourceLoan['LoanNumber'] = null;
+    $titleSync->synchronize();
+    check($titleEm->find(Project::class, $legacy->getId())->getTitle() === 'Bruikleen 10', 'Use the loan ID when neither a suitable title nor a reference is available.');
+    unset($sourceLoan);
+    $titleEm->close();
+
     // Exhibition display dates: backfill old imports without guessing dates or replacing local edits.
     $dateEm = manager();
     $dateState = state();
@@ -691,7 +735,7 @@ try {
     foreach ($statusCases as $i => [$start, $end, $beforeStatus, $afterStatus]) {
         $id = (string) (200 + $i);
         $statusState['data']['loans'][] = ['LoanID' => $id, 'LoanNumber' => 'STATUS-' . $id, 'LoanIn' => '1',
-            'Description' => 'Status fixture ' . $id, 'BeginISODate' => $start, 'EndISODate' => $end, 'LoanStatus' => 'Open'];
+            'Mnemonic' => 'Status fixture ' . $id, 'Description' => null, 'BeginISODate' => $start, 'EndISODate' => $end, 'LoanStatus' => 'Open'];
         $legacy = (new Project('Legacy status fixture', Project::TYPE_LOAN))->setStatus($beforeStatus);
         $legacy->applyTmsSource('loans', $id, ['record' => [], 'mapped' => []], $today);
         $statusEm->persist($legacy);
@@ -701,7 +745,7 @@ try {
     $localDates->applyTmsSource('loans', '210', ['record' => [],
         'mapped' => ['startDate' => $day('-2 days'), 'endDate' => $day('-1 day')]], $today);
     $statusState['data']['loans'][] = ['LoanID' => '210', 'LoanNumber' => 'STATUS-210', 'LoanIn' => '1',
-        'Description' => 'Local dates', 'BeginISODate' => $day('-2 days'), 'EndISODate' => $day('-1 day'), 'LoanStatus' => 'Closed'];
+        'Mnemonic' => 'Local dates', 'Description' => null, 'BeginISODate' => $day('-2 days'), 'EndISODate' => $day('-1 day'), 'LoanStatus' => 'Closed'];
     $statusEm->persist($localDates);
     $localProject = (new Project('Local project outside the import'))->setEndDate($today->modify('-1 day'));
     $statusEm->persist($localProject);

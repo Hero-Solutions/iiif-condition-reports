@@ -90,11 +90,34 @@ foreach (['report_form_renderer', '_document', '_document_context', '_damage_ann
     $templates['reports/' . $name . '.html.twig'] = file_get_contents($root . '/templates/reports/' . $name . '.html.twig');
 }
 $templates['fixture'] = "{% import 'reports/report_form_renderer.html.twig' as form %}{{ form.render_measurements(measurements, data) }}";
+$templates['groups'] = "{% import 'reports/report_form_renderer.html.twig' as form %}{{ form.measurement_groups(groups, part, 2) }}";
 $twig = new Environment(new TwigArrayLoader($templates), ['strict_variables' => true, 'autoescape' => 'html']);
 $twig->addFilter(new TwigFilter('trans', $translator->trans(...)));
 $twig->addFilter(new TwigFilter('report_title', static fn ($report) => 'Test report'));
 foreach (['nl', 'en'] as $locale) {
     $translator->setLocale($locale);
+    $grouped = ['number_of_parts' => '2', 'measurement_groups' => [
+        ['inventory' => '', 'name' => '', 'rows' => [
+            ['kind' => 'With frame', 'source' => ['description' => 'open toestand', 'height' => '193', 'width' => '494', 'depth' => '12.6'], 'manual' => []],
+            ['kind' => 'With frame', 'source' => ['description' => 'gesloten toestand', 'height' => '193', 'width' => '248.8'], 'manual' => []],
+        ]],
+        ['inventory' => '169', 'name' => 'linkerluik', 'rows' => [
+            ['kind' => 'With frame', 'source' => ['height' => '182.7', 'weight' => '28.5'], 'manual' => ['description' => 'Eigen maat', 'width' => '122.5']],
+        ]],
+        ['inventory' => '170', 'name' => 'rechterluik', 'rows' => [
+            ['kind' => 'Without frame', 'source' => ['diameter' => '12'], 'manual' => []],
+        ]],
+    ]];
+    $html = $twig->render('groups', ['groups' => $grouped['measurement_groups'], 'part' => \App\Service\ReportMeasurementDefaults::blankPart($object)]);
+    check(str_contains($html, 'readonly value="494"') && !str_contains($html, 'name="report_data[measurement_groups][0][rows][0][width]"'), 'Source values cannot be edited.');
+    check(str_contains($html, 'name="report_data[measurement_groups][0][rows][1][depth]"') && str_contains($html, 'value="Eigen maat"'), 'Missing axes and descriptions are editable.');
+    $groupRows = $rows('painting', $grouped);
+    check(count($groupRows) === 5 && str_contains($groupRows[1]['label'], 'open toestand') && $groupRows[1]['values'] === ['193 × 494 × 12.6 cm'], 'Whole work, open.');
+    check(str_contains($groupRows[2]['label'], 'gesloten toestand') && $groupRows[2]['values'] === ['193 × 248.8 cm'], 'No invented depth.');
+    check(str_contains($groupRows[3]['label'], '169') && str_contains($groupRows[3]['label'], 'linkerluik') && str_contains($groupRows[3]['label'], 'Eigen maat')
+        && $groupRows[3]['values'] === ['182.7 × 122.5 cm', $translator->trans('Weight') . ': 28.5 kg'], 'Linked part, manual values and kg.');
+    check($groupRows[4]['values'] === ['Diameter: 12 cm'], 'Diameter needs a unit.');
+
     $form = $twig->render('fixture', ['measurements' => $measurements['painting'], 'data' => $reloaded]);
     check(str_contains($form, 'name="report_data[height_full]" value="10"'), 'Whole-work fields must keep their values.');
     check(str_contains($form, 'name="report_data[measurement_parts][1][height_with_frame]" value="20"'), 'First part must be restored into its own inputs.');
@@ -129,6 +152,10 @@ foreach (['nl', 'en'] as $locale) {
             'report_sections' => $builder->sections($documentReport, ['measurements' => $measurements['painting']]),
         ];
         foreach (['reports/_document.html.twig', 'reports/pdf.html.twig'] as $template) {
+            $groupContext = $context;
+            $groupContext['report_sections'][0]['blocks'][0]['rows'] = $groupRows;
+            $groupHtml = $twig->render($template, $groupContext);
+            check(str_contains($groupHtml, 'gesloten toestand') && str_contains($groupHtml, '193 × 248.8 cm') && str_contains($groupHtml, 'linkerluik'), 'Grouped measurements missing from ' . $template);
             $html = $twig->render($template, $context);
             check(str_contains($html, '10 × 10 × 15 cm'), 'Compact dimensions missing from ' . $template);
             check(str_contains($html, $translator->trans('Without frame')), 'Measurement group missing from ' . $template);

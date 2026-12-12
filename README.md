@@ -29,27 +29,40 @@ Ansible manages this flag through `condition_reports.manual_object_creation_enab
 
 ## Datahub measurements
 
-Harvest stores LIDO measurements on the object, grouped by `extentMeasurements`.
-Structured `measurementType` / `measurementValue` / `measurementUnit` fields always
-take precedence over `displayObjectMeasurements`, including zeroes and values
-that appear incorrect. Repeated values use the first occurrence in document order.
-Corrections belong in TMS; the importer does not compare plausibility or repair data.
-Lengths are converted to cm (mm, cm, dm, m, inches and feet); weights to kg (g, kg).
-When axis labels are absent, a pair/triple uses H × W (× D). Plain display dimensions
-with an explicit unit fill missing axes only. Unknown units are not guessed.
+For the first deployment, replace only the `vdimensions` view from
+`tmssync/schema.sql`. Install `Datahub-Fixes/datahub.kmska.be.fix`, rebuild the
+KMSKA export including the dimensions cache and republish the records. Deploy
+the report changes and run a full `php bin/console app:datahub:harvest`. This
+also upgrades existing drafts. No report database schema migration is needed.
 
-New reports start with the latest imported measurements, assuming one part.
-For paintings/paper, `Inclusief lijst` fills the framed measurements and `Volledig`
-the unframed measurements. For paintings, the framed measurement also fills the
-complete-work group. For sculptures/other objects, `Volledig` fills the complete
-work and its single part. `Dagmaat` and `Onderdeel` remain separate source groups;
-they are not substituted for complete-work measurements. Paper storage-box fields
-are not filled from frame dimensions.
+The public export keeps one LIDO set per axis. Only reviewed descriptions
+with both TMS visibility flags set get an optional `qualifierMeasurements`.
+To approve an additional wording, add the exact text to the view and repeat
+the export. Never pass through free-text notes.
 
-Current source values take precedence over copied measurements from a previous
-report; other copied fields remain intact. Existing drafts and finalized reports
-keep their stored measurements. No database migration is needed; objects receive
-measurements on their next harvest. Offline regression: `tests/datahub_measurements.php`.
+The report harvest groups axes by extent, display text and qualifier within
+each object. Structured measurements take priority. Plain H × W (× D) text
+with a unit can fill missing axes. Lengths use cm and weights use kg. A zero
+stays in the source record and leaves an editable field in the report.
+`Dagmaat` never supplies a missing unframed size.
+
+The first group describes the work. Direct LIDO whole-to-part links supply
+separate groups by local TMS inventory number. A missing child keeps its number
+and editable fields. Measurements recorded on the parent stay there. We cannot
+distinguish registrations with identical public fields or infer which linked
+object a free-text part description belongs to.
+
+After harvest, active reports refresh their source values. Selected imports
+also refresh parents of the selected parts. Finalized and archived reports
+keep their snapshots. The server accepts edits only to missing values.
+Unmatched or conflicting manual input stays visible for review. Old drafts
+lack field provenance, so values identical to the previous import are treated
+as imported during conversion. Check older drafts with manual corrections
+or manually numbered parts after the first harvest.
+
+Offline tests cover the import and updates in `tests/datahub_measurements.php`,
+the editor and documents in `tests/report_measurements.php`, and dynamic
+parts in `tests/report_measurement_parts.js`.
 
 ## Historical main images
 

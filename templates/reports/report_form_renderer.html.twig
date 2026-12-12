@@ -22,6 +22,56 @@
     <button type="submit" {% if form_id %}form="{{ form_id }}"{% endif %} class="secondary report-media-retry" data-report-media-retry hidden>{{ 'reports.media_retry'|trans }}</button>
 {% endmacro %}
 
+{% macro measurement_groups(groups, template, linked) %}
+    <div class="report-section">
+        <h3>{{ 'reports.measurements'|trans }}</h3>
+        <p class="muted">{{ 'reports.measurement_source'|trans }}</p>
+        {{ _self.measurement_group(0, groups[0]) }}
+        <div data-measurement-parts data-minimum-parts="{{ (linked or groups|length == 2) ? 1 : 2 }}" data-linked-parts="{{ linked }}">
+            {% for number, group in groups %}
+                {% if number > 0 %}{{ _self.measurement_group(number, group) }}{% endif %}
+            {% endfor %}
+        </div>
+        <template data-measurement-part-template>{{ _self.measurement_group('__part__', template) }}</template>
+    </div>
+{% endmacro %}
+
+{% macro measurement_group(number, group) %}
+    {% set prefix = 'report_data[measurement_groups][' ~ number ~ ']' %}
+    <section class="report-measurement-part"{% if number %} data-measurement-part="{{ number }}"{% endif %}>
+        <h4>{{ number ? 'reports.measurement_part'|trans({'%number%': number}) : 'reports.whole_work'|trans }}{% if group.inventory %} — {{ group.inventory }}{% if group.name %} · {{ group.name }}{% endif %}{% endif %}</h4>
+        {% if number and not group.inventory %}
+            <label class="report-field"><span>{{ 'reports.part_name'|trans }}</span>
+                <input name="{{ prefix }}[name]" value="{{ group.name }}">
+            </label>
+        {% endif %}
+        {% for row in group.rows %}
+            {% set path = prefix ~ '[rows][' ~ loop.index0 ~ ']' %}
+            <div class="report-subsection">
+                <h5>{{ row.kind|trans }}{% if row.source.description is defined %} — {{ row.source.description }}{% endif %}</h5>
+                {% if row.review is defined %}<p>{{ 'reports.check_measurement'|trans }} {{ row.review }}</p>{% endif %}
+                {% if row.source.description is not defined %}
+                    <label class="report-field"><span>{{ 'reports.measurement_description'|trans }}</span>
+                        <input name="{{ path }}[description]" value="{{ row.manual.description|default('') }}">
+                    </label>
+                {% endif %}
+                <div class="report-field-grid">
+                    {% for axis, label in {height: 'Height', width: 'Width', depth: 'Depth', diameter: 'Diameter', weight: 'Weight'} %}
+                        <label class="report-field">
+                            <span>{{ label|trans }} ({{ axis == 'weight' ? 'kg' : 'cm' }}){% if row.source[axis] is defined %} · TMS{% endif %}</span>
+                            {% if row.source[axis] is defined %}
+                                <input readonly value="{{ row.source[axis] }}">
+                            {% else %}
+                                <input {{ _self.numeric_attributes(true) }} name="{{ path }}[{{ axis }}]" value="{{ row.manual[axis]|default('') }}">
+                            {% endif %}
+                        </label>
+                    {% endfor %}
+                </div>
+            </div>
+        {% endfor %}
+    </section>
+{% endmacro %}
+
 {% macro render_measurements(measurements, data) %}
     <div class="report-section">
         <h3>{{ 'reports.measurements'|trans }}</h3>

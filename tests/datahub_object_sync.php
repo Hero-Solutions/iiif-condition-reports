@@ -8,7 +8,7 @@ use App\Datahub\LidoMeasurements;
 use App\Controller\ObjectController;
 use App\Entity\{IIIFManifest, ObjectManifest, ObjectRecord, ObjectLogEntry, Project, ProjectObject, Report, ReportSeries, User};
 use App\Form\ObjectRecordType;
-use App\Service\{ObjectChangeLogger, ObjectImageStorage, ObjectThumbnailProvider, ReportAuthorProvider};
+use App\Service\{ObjectChangeLogger, ObjectImageStorage, ObjectThumbnailProvider, ReportAuthorProvider, ReportMeasurementDefaults, ReportMeasurementSync};
 use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\{EntityManager, ORMSetup};
 use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
@@ -60,7 +60,8 @@ function prepare(HarvestDatahubObjectsCommand $command, array $fields, string $r
 
 function sync(EntityManager $manager, array $fields, string $recordId = 'record-1'): ObjectRecord
 {
-    $command = new HarvestDatahubObjectsCommand($manager, new ParameterBag(), new ObjectChangeLogger($manager), new LidoMeasurements(), new \App\Service\MainImageHistory($manager));
+    $measurements = new ReportMeasurementSync($manager, new ReportMeasurementDefaults());
+    $command = new HarvestDatahubObjectsCommand($manager, new ParameterBag(), new ObjectChangeLogger($manager), new LidoMeasurements(), new \App\Service\MainImageHistory($manager), $measurements);
     $prepared = prepare($command, $fields, $recordId);
     check($prepared !== null, 'Fixture must have an inventory number.');
     callPrivate($command, 'preloadBatch', [$prepared]);
@@ -184,7 +185,8 @@ check(!$imageObject->isDatahubField('image') && $manager->contains($manualLink),
 sync($manager, ['id' => 'IMAGE', 'iiif_image_url' => 'https://images.invalid/public@fixture']);
 check($imageObject->isDatahubField('image') && !$manager->contains($manualLink), 'A Datahub image without manifest must replace a manual manifest.');
 
-$command = new HarvestDatahubObjectsCommand($manager, new ParameterBag(), $logger, new LidoMeasurements(), new \App\Service\MainImageHistory($manager));
+$measurements = new ReportMeasurementSync($manager, new ReportMeasurementDefaults());
+$command = new HarvestDatahubObjectsCommand($manager, new ParameterBag(), $logger, new LidoMeasurements(), new \App\Service\MainImageHistory($manager), $measurements);
 check(prepare($command, ['fallback_id' => 'LOCAL-ID', 'title_nl' => 'No inventory number'], '0001') === null, 'Neither local ID nor record ID is an inventory number.');
 check(prepare($command, ['id' => ' '], '0001') === null, 'Skip empty inventory numbers.');
 check(prepare($command, ['id' => str_repeat('A', 101)], 'record') === null, 'Do not truncate inventory numbers and create false matches.');

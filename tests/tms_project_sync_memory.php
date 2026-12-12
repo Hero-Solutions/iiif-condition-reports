@@ -43,7 +43,7 @@ $transport = static function (string $url, array $headers) use ($counts, $payloa
             'exhibitions' => ['ExhibitionID' => $exhibition, 'ProjectNumber' => 'EX-' . $id,
                 'ExhTitle' => 'Fixture exhibition', 'DisplayDate' => null],
             'loans' => ['LoanID' => $loan, 'LoanNumber' => 'LN-' . $id, 'LoanIn' => '1',
-                'Description' => 'Fixture loan', 'BeginISODate' => null, 'EndISODate' => null, 'LoanStatus' => 'Open'],
+                'Mnemonic' => 'Fixture loan', 'Description' => null, 'BeginISODate' => null, 'EndISODate' => null, 'LoanStatus' => 'Open'],
             'objects' => ['ObjectID' => $object, 'ObjectNumber' => 'MEMORY.' . $id, 'ObjectName' => 'Fixture object', 'Dated' => null],
             'object_titles' => ['TitleID' => (string) ($id - 1), 'ObjectID' => $object, 'Title' => 'Title ' . $id,
                 'LanguageID' => '2', 'Displayed' => '1', 'Active' => '1'],

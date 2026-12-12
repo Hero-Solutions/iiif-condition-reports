@@ -35,19 +35,22 @@ foreach (['projects/form.html.twig', 'projects/index.html.twig'] as $template) {
 }
 $project = new Project('Fixture', Project::TYPE_LOAN);
 $project->applyTmsSource('loans', '10', ['record' => ['LoanIn' => '1', 'LoanStatus' => 'Closed',
-    'LoanNumber' => '0001', 'LoanConditions' => '<script>invalid()</script>'],
+    'LoanNumber' => '0001', 'Mnemonic' => '0001', 'LoanConditions' => '<script>invalid()</script>'],
+    'mapped' => ['title' => 'Example & Co'],
     'parties' => [['DisplayName' => 'Fictieve bruikleengever', 'Role' => 'Lender', 'City' => 'Antwerpen']],
     'documents' => [['PrimaryFileName' => null, 'DisplayFileName' => 'fixture.pdf']],
     'shipments' => [['ShipmentNumber' => 'SHIP-1']]], new DateTimeImmutable('2026-10-18 12:00:00'));
 $html = $twig->render('projects/_tms_source.html.twig', ['project' => $project,
     'related_projects' => [new Project('Exhibition fixture', Project::TYPE_EXHIBITION)], 'app' => ['request' => ['locale' => 'nl']]]);
 check(str_contains($html, 'Fictieve bruikleengever') && str_contains($html, 'Antwerpen') && str_contains($html, 'fixture.pdf'), 'Source context missing.');
+check(str_contains($html, '<dt>' . $translator->trans('projects.project_title') . '</dt><dd>Example &amp; Co</dd>'), 'Show the imported title even if the local project title differs.');
+check(str_contains($html, '<dt>Afkorting</dt><dd>0001</dd>'), 'Label the original TMS mnemonic separately.');
 check(str_contains($html, 'Exhibition fixture') && str_contains($html, 'SHIP-1') && str_contains($html, 'Closed'), 'Relationships/status missing.');
 check(str_contains($html, '&lt;script&gt;') && !str_contains($html, '<script>'), 'Source text must be escaped.');
 $html = $twig->render('projects/_tms_object_context.html.twig', ['source' => ['records' => [['SpecialConditions' => 'Fragile & delicate', 'Remarks' => '<b>plain</b>']]]]);
 check(str_contains($html, 'Fragile &amp; delicate') && str_contains($html, '&lt;b&gt;plain&lt;/b&gt;'), 'Object conditions must be escaped.');
 foreach (['nl', 'en'] as $locale) {
-    foreach (['source_details', 'missing_link', 'local_edits', 'document_metadata', 'courier'] as $key) {
+    foreach (['source_details', 'missing_link', 'local_edits', 'document_metadata', 'courier', 'mnemonic'] as $key) {
         check($translator->trans('tms_sync.' . $key, [], null, $locale) !== 'tms_sync.' . $key, 'Missing translation: ' . $locale . '/' . $key);
     }
 }

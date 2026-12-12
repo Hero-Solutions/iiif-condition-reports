@@ -6,6 +6,16 @@
     <p>{{ 'tms_sync.last_synced'|trans }}: {{ project.lastTmsSyncedAt|date('d/m/Y H:i') }}</p>
     {% if not project.tmsPresent %}<p>{{ 'tms_sync.missing_project'|trans }}</p>{% endif %}
     <dl>
+        {% if project.tmsType == 'loans' %}
+            {% set title = source.mapped.title|default('') %}
+            {% if title is not empty %}
+                <dt>{{ 'projects.project_title'|trans }}</dt><dd>{{ title }}</dd>
+            {% endif %}
+            {% set mnemonic = record.Mnemonic|default('')|trim %}
+            {% if mnemonic is not empty and mnemonic is not same as(title) %}
+                <dt>{{ 'tms_sync.mnemonic'|trans }}</dt><dd>{{ mnemonic }}</dd>
+            {% endif %}
+        {% endif %}
         {% for field, label in {
             'ExhTitle': 'projects.project_title', 'Description': 'projects.description',
             'LoanNumber': 'projects.reference_code', 'ProjectNumber': 'projects.reference_code',

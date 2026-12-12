@@ -43,7 +43,7 @@ namespace {
     use App\Entity\ObjectManifest;
     use App\Entity\ObjectRecord;
     use App\Entity\ObjectLogEntry;
-    use App\Service\ObjectChangeLogger;
+    use App\Service\{ObjectChangeLogger, ReportMeasurementDefaults, ReportMeasurementSync};
     use Doctrine\DBAL\DriverManager;
     use Doctrine\ORM\EntityManager;
     use Doctrine\ORM\Mapping\UnderscoreNamingStrategy;
@@ -79,7 +79,7 @@ namespace {
         $manager = new EntityManager($connection, $config);
         (new SchemaTool($manager))->createSchema(array_map(
             $manager->getClassMetadata(...),
-            [ObjectRecord::class, IIIFManifest::class, ObjectManifest::class, ObjectLogEntry::class],
+            [ObjectRecord::class, IIIFManifest::class, ObjectManifest::class, ObjectLogEntry::class, \App\Entity\Report::class],
         ));
 
         return $manager;
@@ -125,7 +125,8 @@ namespace {
             'placeholder_images' => [],
             'data_definition' => ['id' => ['xpath' => 'workID'], 'title_nl' => ['xpath' => 'title']],
         ]]);
-        $command = new HarvestDatahubObjectsCommand($manager, $parameters, new ObjectChangeLogger($manager), new LidoMeasurements(), new \App\Service\MainImageHistory($manager));
+        $measurements = new ReportMeasurementSync($manager, new ReportMeasurementDefaults());
+        $command = new HarvestDatahubObjectsCommand($manager, $parameters, new ObjectChangeLogger($manager), new LidoMeasurements(), new \App\Service\MainImageHistory($manager), $measurements);
         $input = new ArrayInput($limit === null ? [] : ['--limit' => $limit]);
         $output = new BufferedOutput();
         $status = $command->run($input, $output);
